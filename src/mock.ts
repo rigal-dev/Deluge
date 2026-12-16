@@ -49,8 +49,23 @@ export function generateMockFloods(count = 160): Flood[] {
       x.push(Math.round((lx * Math.cos(ang) - ly * Math.sin(ang)) * 10) / 10);
       y.push(Math.round((lx * Math.sin(ang) + ly * Math.cos(ang)) * 10) / 10);
     }
+    const tx: number[] = [];
+    const ty: number[] = [];
+    const tw: number[] = [];
+    const halfMaj = r * Math.sqrt(elong);
+    const halfMin = r / Math.sqrt(elong);
+    const bend = (rand() - 0.5) * halfMin * 0.7;
+    for (let k = 0; k < 10; k++) {
+      const f = k / 9;
+      const u = (f - 0.5) * 2 * halfMaj * 0.92;
+      const v = Math.sin(f * Math.PI) * bend;
+      tx.push(Math.round((u * Math.cos(ang) - v * Math.sin(ang)) * 10) / 10);
+      ty.push(Math.round((u * Math.sin(ang) + v * Math.cos(ang)) * 10) / 10);
+      tw.push(Math.max(1, Math.round(halfMin * (0.45 + 0.55 * Math.sin(f * Math.PI)))));
+    }
     const lat = Math.round((loc.lat + (rand() - 0.5) * 10) * 10) / 10;
     const lon = Math.round((loc.lon + (rand() - 0.5) * 14) * 10) / 10;
+    const depth = Math.round(Math.min(1, Math.max(0.1, (sev === 2 ? 0.8 : sev === 1.5 ? 0.55 : 0.25) + rand() * 0.18)) * 100) / 100;
     out.push({
       id: `mock-${i + 1}`,
       country: loc.country,
@@ -66,6 +81,9 @@ export function generateMockFloods(count = 160): Flood[] {
       area,
       sev,
       mag,
+      depth,
+      len: Math.round(halfMaj * 1.9),
+      sinu: Math.round((1.02 + rand() * 0.25) * 100) / 100,
       dead: Math.round(rand() * 40),
       disp: Math.round(rand() * 25000),
       lat,
@@ -75,6 +93,9 @@ export function generateMockFloods(count = 160): Flood[] {
       ang: Math.round(ang * 1000) / 1000,
       x,
       y,
+      tx,
+      ty,
+      tw,
     });
   }
   return out.sort((a, b) => a.t0 - b.t0);

@@ -287,10 +287,134 @@ function resampleClosed(pts, count) {
   return out;
 }
 
-/** Computes polygon centroid, area, perimeter, compactness, PCA major-axis angle & elongation. */
+const N_SPINE = 10;
+
+/**
+ * Extracts a curved medial-axis flow spine (upstream -> downstream) directly from
+ * the flood polygon by slicing perpendicular to its PCA major axis.
+ */
+function extractTrajectory(ptsKm, ang) {
+  const ca = Math.cos(-ang);
+  const sa = Math.sin(-ang);
+  const rot = ptsKm.map(([x, y]) => [x * ca - y * sa, x * sa + y * ca]);
+
+  let uMin = Infinity;
+  let uMax = -Infinity;
+  for (const [u] of rot) {
+    if (u < uMin) uMin = u;
+    if (u > uMax) uMax = u;
+  }
+  const span = Math.max(1e-3, uMax - uMin);
+  const n = rot.length;
+
+  const stations = [];
+  for (let k = 0; k < N_SPINE; k++) {
+    const f = 0.04 + (k / (N_SPINE - 1)) * 0.92;
+    const uk = uMin + f * span;
+    const vs = [];
+    for (let i = 0; i < n; i++) {
+      const [u1, v1] = rot[i];
+      const [u2, v2] = rot[(i + 1) % n];
+      if ((u1 <= uk && u2 > uk) || (u2 <= uk && u1 > uk)) {
+        const t = (uk - u1) / (u2 - u1);
+        vs.push(v1 + t * (v2 - v1));
+      }
+    }
+    let vMid = 0;
+    let halfW = span * 0.08;
+    if (vs.length >= 2) {
+      vs.sort((a, b) => a - b);
+      // Use median/envelope midpoint so indented bays still stay inside the main channel
+      const lo = vs[0];
+      const hi = vs[vs.length - 1];
+      vMid = (lo + hi) * 0.5;
+      halfW = Math.max(0.5, (hi - lo) * 0.5);
+    } else {
+      // Nearest vertex fallback at tips
+      let bestD = Infinity;
+      for (const [u, v] of rot) {
+        const d = Math.abs(u - uk);
+        if (d < bestD) {
+          bestD = d;
+          vMid = v;
+        }
+      }
+    }
+    stations.push({ u: uk, v: vMid, w: halfW });
+  }
+
+  // Orient downstream: flow toward the broader floodplain/delta half
+  let wLeft = 0;
+  let wRight = 0;
+  for (let k = 0; k < N_SPINE; k++) {
+    if (k < N_SPINE / 2) wLeft += stations[k].w;
+    else wRight += stations[k].w;
+  }
+  if (wLeft > wRight * 1.03) {
+    stations.reverse();
+  }
+
+  // Gentle smoothing on interior stations so the medial axis curves organically
+  const smooth = stations.map((st, k) => {
+    if (k === 0 || k === N_SPINE - 1) return st;
+    return {
+      u: st.u,
+      v: stations[k - 1].v * 0.25 + st.v * 0.5 + stations[k + 1].v * 0.25,
+      w: stations[k - 1].w * 0.2 + st.w * 0.6 + stations[k + 1].w * 0.2,
+    };
+  });
+
+  // Rotate back into geographic km frame (east, north)
+  const cb = Math.cos(ang);
+  const sb = Math.sin(ang);
+  const tx = [];
+  const ty = [];
+  const tw = [];
+  let totalLen = 0;
+  for (let k = 0; k < N_SPINE; k++) {
+    const x = smooth[k].u * cb - smooth[k].v * sb;
+    const y = smooth[k].u * sb + smooth[k].v * cb;
+    tx.push(x);
+    ty.push(y);
+    tw.push(smooth[k].w);
+    if (k > 0) totalLen += Math.hypot(x - tx[k - 1], y - ty[k - 1]);
+  }
+  const straight = Math.max(1, Math.hypot(tx[N_SPINE - 1] - tx[0], ty[N_SPINE - 1] - ty[0]));
+  const sinu = Math.min(4, Math.max(1, totalLen / straight));
+  const r1 = (v) => Math.round(v * 10) / 10;
+  return {
+    len: Math.round(totalLen),
+    sinu: Math.round(sinu * 100) / 100,
+    tx: tx.map(r1),
+    ty: ty.map(r1),
+    tw: tw.map((w) => Math.max(1, Math.round(w))),
+  };
+}
+
+const TYPE_DEPTH_BIAS = {
+  dam: 0.14,
+  cyclone: 0.08,
+  monsoon: 0.07,
+  snowmelt: 0.03,
+  rain: 0,
+  torrential: -0.05,
+};
+
+/**
+ * Estimates a relative inundation depth index in [0.08, 1.00] from recurrence severity,
+ * flood persistence (duration), and flood mechanism.
+ */
+function estimateDepth(sev, dur, type) {
+  const sevScore = sev === 2 ? 0.92 : sev === 1.5 ? 0.58 : 0.22;
+  const durScore = Math.min(1, Math.log10(Math.max(1, dur)) / Math.log10(90));
+  const mechScore = Math.min(1, Math.max(0, 0.5 + (TYPE_DEPTH_BIAS[type] ?? 0)));
+  const raw = 0.56 * sevScore + 0.34 * durScore + 0.1 * mechScore;
+  return Math.round(Math.min(1, Math.max(0.08, raw)) * 100) / 100;
+}
+
+/** Computes polygon centroid, area, perimeter, compactness, PCA major-axis angle, elongation & trajectory spine. */
 function analyzePolygon(rawRing, refLon, refLat) {
   if (!rawRing || rawRing.length < 3) return null;
-  // Drop duplicate closing point
   let ring = rawRing;
   const first = ring[0];
   const last = ring[ring.length - 1];
@@ -299,7 +423,6 @@ function analyzePolygon(rawRing, refLon, refLat) {
   }
   if (ring.length < 3) return null;
 
-  // Unwrap longitudes relative to refLon so polygons near antimeridian stay intact
   const cosLat = Math.max(0.15, Math.cos(refLat * D2R));
   let ptsKm = ring.map(([lon, lat]) => {
     let dLon = lon - refLon;
@@ -308,7 +431,6 @@ function analyzePolygon(rawRing, refLon, refLat) {
     return [dLon * KM_PER_DEG * cosLat, (lat - refLat) * KM_PER_DEG];
   });
 
-  // Compute signed area & true geometric centroid
   let a2 = 0;
   let cx = 0;
   let cy = 0;
@@ -325,11 +447,9 @@ function analyzePolygon(rawRing, refLon, refLat) {
   cx /= 3 * a2;
   cy /= 3 * a2;
 
-  // Ensure consistent CCW winding and center at (0, 0)
   if (a2 < 0) ptsKm.reverse();
   ptsKm = ptsKm.map(([x, y]) => [x - cx, y - cy]);
 
-  // Smooth very coarse polygons (hand-sketched envelopes < 18 vertices) gently so contours feel organic
   if (ptsKm.length < 18) {
     ptsKm = chaikinClosed(ptsKm);
   }
@@ -337,7 +457,6 @@ function analyzePolygon(rawRing, refLon, refLat) {
   const sampled = resampleClosed(ptsKm, N_VERTS);
   if (!sampled) return null;
 
-  // Recompute perimeter & area on sampled contour for consistent morphology metrics
   let sArea2 = 0;
   let perim = 0;
   for (let i = 0; i < N_VERTS; i++) {
@@ -351,7 +470,6 @@ function analyzePolygon(rawRing, refLon, refLat) {
 
   const comp = Math.min(1, Math.max(0.05, (4 * Math.PI * sArea) / (perim * perim)));
 
-  // PCA covariance matrix of perimeter vertices -> principal major axis orientation & elongation
   let cxx = 0;
   let cyy = 0;
   let cxy = 0;
@@ -370,7 +488,9 @@ function analyzePolygon(rawRing, refLon, refLat) {
   const l2 = Math.max(1e-6, (tr - diff) * 0.5);
   const elong = Math.min(10, Math.max(1, Math.sqrt(l1 / l2)));
 
-  // Shift geographic centroid slightly to match polygon centroid
+  // Extract medial-axis flow trajectory from the full un-decimated polygon
+  const traj = extractTrajectory(ptsKm, ang);
+
   const trueLon = refLon + cx / (KM_PER_DEG * cosLat);
   const trueLat = refLat + cy / KM_PER_DEG;
 
@@ -381,8 +501,13 @@ function analyzePolygon(rawRing, refLon, refLat) {
     comp: Math.round(comp * 100) / 100,
     elong: Math.round(elong * 100) / 100,
     ang: Math.round(ang * 1000) / 1000,
+    len: traj.len,
+    sinu: traj.sinu,
     x: sampled.map((p) => r1(p[0])),
     y: sampled.map((p) => r1(p[1])),
+    tx: traj.tx,
+    ty: traj.ty,
+    tw: traj.tw,
   };
 }
 
@@ -424,6 +549,7 @@ for (let i = 0; i < recs.length; i++) {
   const cause = cleanCause(r.MainCause);
   const region = classifyRegion(country, poly.lat, poly.lon);
   const mag = Math.round(Math.log10(dur * sev * area) * 100) / 100;
+  const depth = estimateDepth(sev, dur, type);
   const dead = Math.max(0, Math.round(Number(r.Dead) || 0));
   const disp = Math.max(0, Math.round(Number(r.Displaced) || 0));
 
@@ -442,6 +568,9 @@ for (let i = 0; i < recs.length; i++) {
     area: Math.round(area),
     sev,
     mag,
+    depth,
+    len: poly.len,
+    sinu: poly.sinu,
     dead,
     disp,
     lat: poly.lat,
@@ -451,6 +580,9 @@ for (let i = 0; i < recs.length; i++) {
     ang: poly.ang,
     x: poly.x,
     y: poly.y,
+    tx: poly.tx,
+    ty: poly.ty,
+    tw: poly.tw,
   };
   if (other && other !== country) item.other = other;
   out.push(item);

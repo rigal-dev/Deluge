@@ -14,6 +14,10 @@ An interactive visualization of **4,825 global flood footprints (1985–2019)** 
   - **Radial**: Chronological polar compass (`1985–2019` clockwise from top) with floods positioned radially by DFO Flood Magnitude (`M = log10(Duration × Severity × Area)`).
   - **Timeline**: Historical rhythm (`1985–2019`) with flood footprints rising from the baseline by magnitude.
   - **Map**: True geographic flood footprints draped over Natural Earth 110m land outlines, illuminating Earth's recurrent floodplains.
+- **Three display layers** (`Surface` | `Trajectory` | `Depth`):
+  - **Surface**: Full inundation perimeter contours with translucent bathymetric glow.
+  - **Trajectory**: Curved medial-axis flow paths derived from each flood polygon (headwaters → downstream floodplain), tapering by local valley breadth with directional arrows on hover.
+  - **Depth**: Layered dark-to-light bathymetric shading (dark navy shallows → bright glacier-cyan deep cores), estimated from DFO recurrence severity, persistence, and flood mechanism.
 - **Three sizing modes**: `Real area`, `Equal size` (pure footprint morphology), and `By duration` (`√days`).
 - **Unified or Split layout** across 9 dimensions: Cause, Region, Severity, Hemisphere, Era, Season, Shape (compactness), Duration, and Impact.
 - **Dual color encoding**: DFO Flood Magnitude ramp (cobalt → cerulean → cyan → amber → crimson) or Flood Type palette.

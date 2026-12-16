@@ -111,13 +111,26 @@ export interface Flood {
   elong: number;
   /** Principal major axis angle in radians (counter-clockwise from east). */
   ang: number;
+  /** Estimated relative inundation depth index (0..1, derived from severity, duration & flood type). */
+  depth: number;
+  /** Curved medial-axis trajectory length (km). */
+  len: number;
+  /** Trajectory sinuosity (curved length / straight end-to-end distance). */
+  sinu: number;
   /** Resampled closed contour vertices: km east of centroid. */
   x: number[];
   /** Resampled closed contour vertices: km north of centroid. */
   y: number[];
+  /** Medial-axis trajectory spine points (upstream -> downstream): km east of centroid. */
+  tx: number[];
+  /** Medial-axis trajectory spine points (upstream -> downstream): km north of centroid. */
+  ty: number[];
+  /** Local inundation half-width along each trajectory station (km). */
+  tw: number[];
 }
 
 export type ViewMode = 'overlay' | 'field' | 'radial' | 'timeline' | 'map';
+export type RenderMode = 'surface' | 'trajectory' | 'depth';
 export type ScaleMode = 'real' | 'equal' | 'duration';
 export type LayoutMode = 'unified' | 'split';
 export type ColorMode = 'magnitude' | 'type';
@@ -155,6 +168,7 @@ export interface FilterState {
 
 export interface ViewState {
   mode: ViewMode;
+  render: RenderMode;
   layout: LayoutMode;
   splitBy: SplitKey;
   scale: ScaleMode;
@@ -175,9 +189,33 @@ export function isFlood(v: unknown): v is Flood {
   if (!REGION_GROUPS.all.includes(f.region as Region)) return false;
   if (!FLOOD_TYPES.includes(f.type as FloodType)) return false;
   if (f.sev !== 1 && f.sev !== 1.5 && f.sev !== 2) return false;
-  for (const k of ['year', 't0', 'dur', 'area', 'mag', 'dead', 'disp', 'lat', 'lon', 'comp', 'elong', 'ang'] as const) {
+  for (const k of [
+    'year',
+    't0',
+    'dur',
+    'area',
+    'mag',
+    'dead',
+    'disp',
+    'lat',
+    'lon',
+    'comp',
+    'elong',
+    'ang',
+    'depth',
+    'len',
+    'sinu',
+  ] as const) {
     if (typeof f[k] !== 'number' || !Number.isFinite(f[k])) return false;
   }
-  if (!isNumArray(f.x) || !isNumArray(f.y)) return false;
-  return f.x.length >= 6 && f.x.length === f.y.length;
+  if (!isNumArray(f.x) || !isNumArray(f.y) || !isNumArray(f.tx) || !isNumArray(f.ty) || !isNumArray(f.tw)) {
+    return false;
+  }
+  return (
+    f.x.length >= 6 &&
+    f.x.length === f.y.length &&
+    f.tx.length >= 4 &&
+    f.tx.length === f.ty.length &&
+    f.tx.length === f.tw.length
+  );
 }

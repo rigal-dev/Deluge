@@ -7,6 +7,7 @@ import {
   type Flood,
   type FloodType,
   type Region,
+  type RenderMode,
   type ScaleMode,
   type SplitKey,
   type ViewMode,
@@ -19,6 +20,7 @@ const MAP_CENTER_LON = 20;
 const KM_PER_DEG = 111.19;
 const D2R = Math.PI / 180;
 const MODES: readonly ViewMode[] = ['overlay', 'field', 'radial', 'timeline', 'map'];
+const RENDERS: readonly RenderMode[] = ['surface', 'trajectory', 'depth'];
 const SCALES: readonly ScaleMode[] = ['real', 'equal', 'duration'];
 const MIN_ZOOM = 0.4;
 const MAX_ZOOM = 35;
@@ -58,6 +60,13 @@ export const MAG_COLORS = {
   ext: '#F43F5E',
 } as const;
 
+export const DEPTH_COLORS = {
+  shallow: '#172554',
+  moderate: '#0369A1',
+  deep: '#38BDF8',
+  extreme: '#E0F2FE',
+} as const;
+
 // Smooth magnitude -> colour ramp (DFO Flood Magnitude 3.0 .. 8.2)
 const MAG_STOPS: ReadonlyArray<readonly [number, number, number, number]> = [
   [3.0, 0x1d, 0x4e, 0xd8], // deep cobalt
@@ -68,31 +77,68 @@ const MAG_STOPS: ReadonlyArray<readonly [number, number, number, number]> = [
   [8.4, 0xff, 0x2e, 0x55], // incandescent crimson
 ];
 
-const MAG_LUT: string[] = (() => {
+// Bathymetric dark-to-light depth ramp (0 = dark shallow abyss -> 1 = luminous ice-cyan crest)
+const DEPTH_STOPS: ReadonlyArray<readonly [number, number, number, number]> = [
+  [0.0, 0x0a, 0x16, 0x33], // dark abyssal navy
+  [0.28, 0x14, 0x35, 0x6e], // deep marine blue
+  [0.52, 0x03, 0x69, 0xa1], // ocean sapphire
+  [0.74, 0x22, 0xd3, 0xee], // luminous aqua
+  [0.92, 0xba, 0xe6, 0xfd], // bright glacier sky
+  [1.0, 0xf0, 0xf9, 0xff], // pale ice crest
+];
+
+function buildLut(stops: ReadonlyArray<readonly [number, number, number, number]>, min: number, max: number): string[] {
   const out: string[] = [];
   for (let i = 0; i <= 100; i++) {
-    const m = 3.0 + (i / 100) * 5.4;
-    let a = MAG_STOPS[0];
-    let b = MAG_STOPS[MAG_STOPS.length - 1];
-    for (let j = 0; j < MAG_STOPS.length - 1; j++) {
-      if (m <= MAG_STOPS[j + 1][0]) {
-        a = MAG_STOPS[j];
-        b = MAG_STOPS[j + 1];
+    const v = min + (i / 100) * (max - min);
+    let a = stops[0];
+    let b = stops[stops.length - 1];
+    for (let j = 0; j < stops.length - 1; j++) {
+      if (v <= stops[j + 1][0]) {
+        a = stops[j];
+        b = stops[j + 1];
         break;
       }
     }
-    const t = Math.min(1, Math.max(0, (m - a[0]) / Math.max(1e-6, b[0] - a[0])));
+    const t = Math.min(1, Math.max(0, (v - a[0]) / Math.max(1e-6, b[0] - a[0])));
     const r = Math.round(a[1] + (b[1] - a[1]) * t);
     const g = Math.round(a[2] + (b[2] - a[2]) * t);
     const bl = Math.round(a[3] + (b[3] - a[3]) * t);
     out.push(`rgb(${r},${g},${bl})`);
   }
   return out;
-})();
+}
+
+const MAG_LUT = buildLut(MAG_STOPS, 3.0, 8.4);
+const DEPTH_LUT = buildLut(DEPTH_STOPS, 0, 1);
 
 export function magColor(mag: number): string {
   const idx = Math.round(clamp01((mag - 3.0) / 5.4) * 100);
   return MAG_LUT[idx];
+}
+
+export function depthColor(d: number): string {
+  return DEPTH_LUT[Math.round(clamp01(d) * 100)];
+}
+
+/** Modulates a flood-type base RGB darker when shallow and lighter/paler when deep. */
+function depthTintedColor(rgb: readonly [number, number, number], d: number): string {
+  const t = clamp01(d);
+  let r: number;
+  let g: number;
+  let b: number;
+  if (t < 0.55) {
+    const f = 0.24 + (t / 0.55) * 0.76;
+    r = Math.round(10 + (rgb[0] - 10) * f);
+    g = Math.round(16 + (rgb[1] - 16) * f);
+    b = Math.round(30 + (rgb[2] - 30) * f);
+  } else {
+    const f = ((t - 0.55) / 0.45) * 0.68;
+    r = Math.round(rgb[0] + (244 - rgb[0]) * f);
+    g = Math.round(rgb[1] + (250 - rgb[1]) * f);
+    b = Math.round(rgb[2] + (255 - rgb[2]) * f);
+  }
+  return `rgb(${r},${g},${b})`;
 }
 
 export function typeColor(type: FloodType): string {
@@ -133,19 +179,30 @@ class Tween {
 interface Prepared {
   f: Flood;
   n: number;
+  m: number;
   hemi: 0 | 1;
   grp: number;
   pgrp: number;
   /** Principal-axis-aligned contour (km from centroid, major axis along +x). */
   px: Float32Array;
   py: Float32Array;
+  /** Principal-axis-aligned trajectory spine (upstream -> downstream, flowing +x). */
+  ptx: Float32Array;
+  pty: Float32Array;
+  /** Origin-anchored trajectory spine (upstream at 0,0) for Overlay flow plume. */
+  atx: Float32Array;
+  aty: Float32Array;
+  /** Normalized local valley half-width along trajectory stations (0.25..1). */
+  twNorm: Float32Array;
   /** Equivalent-circle radius of the polygon in km (sqrt(polyArea / pi)). */
   rNorm: number;
   /** Farthest vertex radius in km. */
   rMax: number;
-  /** Unwrapped geographic map coordinates (lon - center, lat). */
+  /** Unwrapped geographic map coordinates (lon - center, lat) for contour and spine. */
   mx: Float32Array;
   my: Float32Array;
+  mtx: Float32Array;
+  mty: Float32Array;
   /** Duration sqrt factor normalized for By-duration scale mode. */
   durFactor: number;
   /** Field coordinates in [0, 1] (log duration, log area). */
@@ -159,15 +216,23 @@ interface Prepared {
   /** Radial angle cos/sin (earliest at top, clockwise). */
   cr: number;
   sr: number;
-  /** Precomputed colors for fast rendering. */
+  /** Precomputed colors for fast rendering across all render & color modes. */
   magCol: string;
   typeCol: string;
+  depthOuter: string;
+  depthMid: string;
+  depthCore: string;
+  typeDepthOuter: string;
+  typeDepthMid: string;
+  typeDepthCore: string;
   /** Animated visibility & filter pass flag. */
   alpha: number;
   target: boolean;
   /** Projected screen-space polygon & bounds for current frame. */
   sx: Float32Array;
   sy: Float32Array;
+  stx: Float32Array;
+  sty: Float32Array;
   scx: number;
   scy: number;
   bMinX: number;
@@ -175,6 +240,10 @@ interface Prepared {
   bMinY: number;
   bMaxY: number;
   bArea: number;
+  tbMinX: number;
+  tbMaxX: number;
+  tbMinY: number;
+  tbMaxY: number;
 }
 
 interface Dim {
@@ -229,11 +298,14 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 export class DelugeEngine {
   private readonly ctx: CanvasRenderingContext2D;
   private floods: Prepared[] = [];
+  private floodsByDepth: Prepared[] = [];
   private view: ViewState | null = null;
   private weightTween = new Tween([1, 0, 0, 0, 0], TRANSITION_MS);
+  private renderTween = new Tween([1, 0, 0], TRANSITION_MS);
   private scaleTween = new Tween([1, 0, 0], TRANSITION_MS);
   private splitTween = new Tween([0], TRANSITION_MS);
   private colorBy: ColorMode = 'magnitude';
+  private curRenderWeight: [number, number, number] = [1, 0, 0];
   private tMin = 1985;
   private tMax = 2020;
   private intensity = 0.65;
@@ -409,6 +481,7 @@ export class DelugeEngine {
 
   setData(floods: Flood[]): void {
     this.floods = floods.map((f) => this.prepare(f));
+    this.floodsByDepth = this.floods.slice().sort((a, b) => a.f.depth - b.f.depth);
     this.intro = this.floods.length > 0 ? 0 : 1;
     this.computeSplitStats();
     this.assignGroups(this.curLayout.key);
@@ -454,6 +527,12 @@ export class DelugeEngine {
     if (!prev || prev.mode !== next.mode) {
       this.weightTween.retarget(
         MODES.map((m) => (m === next.mode ? 1 : 0)),
+        now,
+      );
+    }
+    if (!prev || prev.render !== next.render) {
+      this.renderTween.retarget(
+        RENDERS.map((r) => (r === next.render ? 1 : 0)),
         now,
       );
     }
@@ -704,6 +783,41 @@ export class DelugeEngine {
     const polyArea = Math.max(10, Math.abs(polyArea2) * 0.5);
     const rNorm = Math.max(3, Math.sqrt(polyArea / Math.PI));
 
+    // Trajectory spine (10 stations upstream -> downstream)
+    const m = f.tx.length;
+    const ptx = new Float32Array(m);
+    const pty = new Float32Array(m);
+    const atx = new Float32Array(m);
+    const aty = new Float32Array(m);
+    const mtx = new Float32Array(m);
+    const mty = new Float32Array(m);
+    const twNorm = new Float32Array(m);
+
+    // Check rotated direction so Overlay trajectories always flow cleanly left -> right (+x)
+    const rx0 = f.tx[0] * ca - f.ty[0] * sa;
+    const rxLast = f.tx[m - 1] * ca - f.ty[m - 1] * sa;
+    const flipX = rxLast < rx0 ? -1 : 1;
+
+    let maxW = 1;
+    for (let k = 0; k < m; k++) if (f.tw[k] > maxW) maxW = f.tw[k];
+
+    for (let k = 0; k < m; k++) {
+      const xi = f.tx[k];
+      const yi = f.ty[k];
+      const rx = (xi * ca - yi * sa) * flipX;
+      const ry = (xi * sa + yi * ca) * flipX;
+      ptx[k] = rx;
+      pty[k] = ry;
+      mtx[k] = lon0 + xi / (KM_PER_DEG * cosLat);
+      mty[k] = Math.max(-85, Math.min(85, f.lat + yi / KM_PER_DEG));
+      twNorm[k] = 0.28 + 0.72 * (f.tw[k] / maxW);
+    }
+    // Origin-anchored spine for Overlay trajectory flow (upstream head at 0,0)
+    for (let k = 0; k < m; k++) {
+      atx[k] = ptx[k] - ptx[0];
+      aty[k] = pty[k] - pty[0];
+    }
+
     // Deterministic sub-day micro-offset for Field x-axis so discrete integer days don't collapse into rigid stripes
     let h = 2166136261;
     for (let i = 0; i < f.id.length; i++) {
@@ -715,18 +829,29 @@ export class DelugeEngine {
     const fieldY = clamp01((Math.log10(Math.max(250, f.area)) - LOG_AREA_MIN) / (LOG_AREA_MAX - LOG_AREA_MIN));
     const magNorm = clamp01((f.mag - MAG_MIN) / (MAG_MAX - MAG_MIN));
 
+    const d = f.depth;
+    const rgb = FLOOD_TYPE_META[f.type].rgb;
+
     return {
       f,
       n,
+      m,
       hemi: f.hemi === 'N' ? 0 : 1,
       grp: 0,
       pgrp: 0,
       px,
       py,
+      ptx,
+      pty,
+      atx,
+      aty,
+      twNorm,
       rNorm,
       rMax,
       mx,
       my,
+      mtx,
+      mty,
       durFactor: 0.5,
       fieldX,
       fieldY,
@@ -737,10 +862,18 @@ export class DelugeEngine {
       sr: 0,
       magCol: magColor(f.mag),
       typeCol: typeColor(f.type),
+      depthOuter: depthColor(d * 0.42),
+      depthMid: depthColor(d * 0.74),
+      depthCore: depthColor(Math.min(1, d * 1.05)),
+      typeDepthOuter: depthTintedColor(rgb, d * 0.4),
+      typeDepthMid: depthTintedColor(rgb, d * 0.72),
+      typeDepthCore: depthTintedColor(rgb, Math.min(1, d * 1.05)),
       alpha: 0,
       target: false,
       sx: new Float32Array(n),
       sy: new Float32Array(n),
+      stx: new Float32Array(m),
+      sty: new Float32Array(m),
       scx: 0,
       scy: 0,
       bMinX: 0,
@@ -748,6 +881,10 @@ export class DelugeEngine {
       bMinY: 0,
       bMaxY: 0,
       bArea: 0,
+      tbMinX: 0,
+      tbMaxX: 0,
+      tbMinY: 0,
+      tbMaxY: 0,
     };
   }
 
@@ -954,6 +1091,9 @@ export class DelugeEngine {
     const { w, s, ws } = this.computeGeos(now);
     const [wO, wF, wR, wT, wM] = w;
     const [wsR, wsE, wsD] = ws;
+    const rw = this.renderTween.value(now);
+    const [wSurf, wTraj, wDepth] = rw;
+    this.curRenderWeight = [wSurf, wTraj, wDepth];
     const { z, tx, ty } = this.cam;
     const swapE = this.swapActive ? this.swapTween.value(now)[0] : 1;
     const ax = swapE;
@@ -965,9 +1105,10 @@ export class DelugeEngine {
     ctx.fillStyle = BG;
     ctx.fillRect(0, 0, W, H);
 
-    // Guides & geographic backdrop
+    // Guides & geographic backdrop (Overlay guides draw after floods in Depth/Trajectory so labels never get submerged)
     if (wM * ax > 0.01) this.drawLand(wM * ax, s);
-    if (wO * ax > 0.01) this.drawOverlayGuides(wO * ax, wsR, wsE, s);
+    const overlayOnTop = wDepth + wTraj > 0.25;
+    if (wO * ax > 0.01 && !overlayOnTop) this.drawOverlayGuides(wO * ax, wsR, wsE, wTraj, s);
     if (wF * ax > 0.01) this.drawFieldAxes(wF * ax, s);
     if (wR * ax > 0.01) this.drawRadialGuides(wR * ax, s);
     if (wT * ax > 0.01) this.drawTimeAxis(wT * ax, s);
@@ -980,7 +1121,10 @@ export class DelugeEngine {
       }
     }
 
-    // Project all visible flood polygons to screen space
+    const needPoly = wSurf + wDepth > 0.005;
+    const needTraj = wTraj > 0.005;
+
+    // Project all visible floods to screen space
     for (const p of this.floods) {
       if (p.alpha < 0.003) continue;
       const g = this.swapActive
@@ -988,7 +1132,6 @@ export class DelugeEngine {
         : this.geos[p.grp];
 
       const invR = 1 / p.rNorm;
-      // Clamp miniature real-area scale so micro floods remain visible (~2.5px) and mega-floods don't eclipse the plot
       const realMiniClamp = Math.min(34 * invR, Math.max(2.6 * invR, dm.kMini));
       const realRadClamp = Math.min(30 * invR, Math.max(2.4 * invR, dm.kRad));
       const realTimeClamp = Math.min(32 * invR, Math.max(2.5 * invR, dm.kTime));
@@ -1009,70 +1152,116 @@ export class DelugeEngine {
       const tcx = g.t0x + p.tf * (g.t1x - g.t0x);
       const tcy = g.ty0 - p.magNorm * g.tH;
 
-      const mcx = g.cx + p.mx[0] * g.mk; // approx center for screen-space centroid
+      const mcx = g.cx + p.mx[0] * g.mk;
       const mcy = g.cy - p.my[0] * g.mk;
 
       const cr = p.cr;
       const sr = p.sr;
-      let minX = Infinity;
-      let maxX = -Infinity;
-      let minY = Infinity;
-      let maxY = -Infinity;
-      let sumX = 0;
-      let sumY = 0;
+      const isHovered = p === this.hovered;
 
-      for (let i = 0; i < p.n; i++) {
-        const px = p.px[i];
-        const py = p.py[i];
-        // Radial polygon oriented so its major axis points radially outward along phi
-        const rxR = px * sr + py * cr;
-        const ryR = px * cr - py * sr;
+      // Project polygon footprint contour
+      if (needPoly || isHovered) {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        let sumX = 0;
+        let sumY = 0;
+        for (let i = 0; i < p.n; i++) {
+          const px = p.px[i];
+          const py = p.py[i];
+          const rxR = px * sr + py * cr;
+          const ryR = px * cr - py * sr;
 
-        const wx =
-          wO * (g.cx + px * sO) +
-          wF * (fcx + px * sF) +
-          wR * (rcx + rxR * sR) +
-          wT * (tcx + px * sT) +
-          wM * (g.cx + p.mx[i] * g.mk);
-        const wy =
-          wO * (g.cy - py * sO) +
-          wF * (fcy - py * sF) +
-          wR * (rcy - ryR * sR) +
-          wT * (tcy - py * sT) +
-          wM * (g.cy - p.my[i] * g.mk);
+          const wx =
+            wO * (g.cx + px * sO) +
+            wF * (fcx + px * sF) +
+            wR * (rcx + rxR * sR) +
+            wT * (tcx + px * sT) +
+            wM * (g.cx + p.mx[i] * g.mk);
+          const wy =
+            wO * (g.cy - py * sO) +
+            wF * (fcy - py * sF) +
+            wR * (rcy - ryR * sR) +
+            wT * (tcy - py * sT) +
+            wM * (g.cy - p.my[i] * g.mk);
 
-        const sx = wx * z + tx;
-        const sy = wy * z + ty;
-        p.sx[i] = sx;
-        p.sy[i] = sy;
-        sumX += sx;
-        sumY += sy;
-        if (sx < minX) minX = sx;
-        if (sx > maxX) maxX = sx;
-        if (sy < minY) minY = sy;
-        if (sy > maxY) maxY = sy;
+          const sx = wx * z + tx;
+          const sy = wy * z + ty;
+          p.sx[i] = sx;
+          p.sy[i] = sy;
+          sumX += sx;
+          sumY += sy;
+          if (sx < minX) minX = sx;
+          if (sx > maxX) maxX = sx;
+          if (sy < minY) minY = sy;
+          if (sy > maxY) maxY = sy;
+        }
+        p.scx = wM > 0.99 ? sumX / p.n : (wO * g.cx + wF * fcx + wR * rcx + wT * tcx + wM * mcx) * z + tx;
+        p.scy = wM > 0.99 ? sumY / p.n : (wO * g.cy + wF * fcy + wR * rcy + wT * tcy + wM * mcy) * z + ty;
+        p.bMinX = minX;
+        p.bMaxX = maxX;
+        p.bMinY = minY;
+        p.bMaxY = maxY;
+        p.bArea = Math.max(1, (maxX - minX) * (maxY - minY));
       }
 
-      p.scx = wM > 0.99 ? sumX / p.n : (wO * g.cx + wF * fcx + wR * rcx + wT * tcx + wM * mcx) * z + tx;
-      p.scy = wM > 0.99 ? sumY / p.n : (wO * g.cy + wF * fcy + wR * rcy + wT * tcy + wM * mcy) * z + ty;
-      p.bMinX = minX;
-      p.bMaxX = maxX;
-      p.bMinY = minY;
-      p.bMaxY = maxY;
-      p.bArea = Math.max(1, (maxX - minX) * (maxY - minY));
+      // Project curved medial-axis trajectory spine
+      if (needTraj || isHovered) {
+        // Fit Overlay trajectories cleanly inside the panel so long downstream arcs stay clear of the right HUD
+        const flowX0 = g.cx - g.vw * 0.34;
+        const sOTraj = sO * 0.72;
+        let tMinX = Infinity;
+        let tMaxX = -Infinity;
+        let tMinY = Infinity;
+        let tMaxY = -Infinity;
+        for (let k = 0; k < p.m; k++) {
+          const txLocal = p.ptx[k];
+          const tyLocal = p.pty[k];
+          const oxT = flowX0 + p.atx[k] * sOTraj;
+          const oyT = g.cy - p.aty[k] * sOTraj;
+          const rxR = txLocal * sr + tyLocal * cr;
+          const ryR = txLocal * cr - tyLocal * sr;
+
+          const wx =
+            wO * oxT +
+            wF * (fcx + txLocal * sF * 1.15) +
+            wR * (rcx + rxR * sR * 1.15) +
+            wT * (tcx + txLocal * sT * 1.15) +
+            wM * (g.cx + p.mtx[k] * g.mk);
+          const wy =
+            wO * oyT +
+            wF * (fcy - tyLocal * sF * 1.15) +
+            wR * (rcy - ryR * sR * 1.15) +
+            wT * (tcy - tyLocal * sT * 1.15) +
+            wM * (g.cy - p.mty[k] * g.mk);
+
+          const sx = wx * z + tx;
+          const sy = wy * z + ty;
+          p.stx[k] = sx;
+          p.sty[k] = sy;
+          if (sx < tMinX) tMinX = sx;
+          if (sx > tMaxX) tMaxX = sx;
+          if (sy < tMinY) tMinY = sy;
+          if (sy > tMaxY) tMaxY = sy;
+        }
+        p.tbMinX = tMinX;
+        p.tbMaxX = tMaxX;
+        p.tbMinY = tMinY;
+        p.tbMaxY = tMaxY;
+        if (!needPoly) {
+          p.scx = p.stx[Math.floor(p.m / 2)];
+          p.scy = p.sty[Math.floor(p.m / 2)];
+        }
+      }
     }
 
     this.updateHover();
 
-    // Draw glowing flood footprints with screen compositing
-    ctx.globalCompositeOperation = 'screen';
-    ctx.lineJoin = 'round';
     const widthScale = clamp01(Math.min(W, H) / 640) * 0.4 + 0.6;
     const dimMul = 1 - this.hoverDim * 0.85;
-    // Density-aware scaling so 4,800 overlapping floods build rich bathymetric depth without washing out
     const density = clamp01(Math.pow(180 / Math.max(this.lastCount, 1), 0.56));
     const lineScale = Math.max(0.18, density) * this.intensity * 1.15;
-    // Slightly stronger strokes when spread out (Field / Radial / Timeline / Map) vs dense central stack (Overlay)
     const spreadBoost = 1 + (1 - wO) * 0.55;
     const fillBase = (0.042 * wO + 0.085 * (1 - wO)) * Math.max(0.18, density) * this.intensity;
 
@@ -1096,8 +1285,22 @@ export class DelugeEngine {
         ctx.save();
         clipTo(h);
       }
-      this.drawGroupFloods(h, dimMul, lineScale * spreadBoost, fillBase, widthScale, wT, z, ty);
+      if (wDepth > 0.01) {
+        this.drawGroupDepth(h, wDepth, dimMul, density, widthScale, wO, wT, z, ty);
+      }
+      if (wSurf > 0.01) {
+        this.drawGroupSurface(h, wSurf, dimMul, lineScale * spreadBoost, fillBase, widthScale, wT, z, ty);
+      }
+      if (wTraj > 0.01) {
+        this.drawGroupTrajectory(h, wTraj, dimMul, lineScale * spreadBoost, widthScale, wO, wM, wT, z, ty);
+      }
       if (clipSplit) ctx.restore();
+    }
+
+    // Draw Overlay rings & labels on top of opaque Depth fills or glowing Trajectory plumes so they always read crisply
+    if (wO * ax > 0.01 && overlayOnTop) {
+      ctx.globalCompositeOperation = 'source-over';
+      this.drawOverlayGuides(wO * ax, wsR, wsE, wTraj, s);
     }
 
     // Hovered flood isolated in crisp luminous white
@@ -1109,26 +1312,66 @@ export class DelugeEngine {
       }
       ctx.globalCompositeOperation = 'source-over';
       ctx.globalAlpha = 1;
-      ctx.beginPath();
-      ctx.moveTo(hp.sx[0], hp.sy[0]);
-      for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
-      ctx.closePath();
 
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
-      ctx.fill();
+      if (wTraj > 0.5) {
+        ctx.save();
+        ctx.setLineDash([4, 5]);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hp.sx[0], hp.sy[0]);
+        for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
 
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.shadowColor = 'rgba(255, 255, 255, 0.9)';
-      ctx.shadowBlur = 12;
-      ctx.lineWidth = 2.2;
-      ctx.stroke();
-      ctx.shadowBlur = 0;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.shadowColor = 'rgba(255, 255, 255, 0.9)';
+        ctx.shadowBlur = 12;
+        ctx.lineWidth = 2.6;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        traceSmoothCurve(ctx, hp.stx, hp.sty, hp.m);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
 
-      // Centroid marker
-      ctx.beginPath();
-      ctx.arc(hp.scx, hp.scy, 3, 0, Math.PI * 2);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(hp.stx[0], hp.sty[0], 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        drawArrowHead(ctx, hp.stx[hp.m - 2], hp.sty[hp.m - 2], hp.stx[hp.m - 1], hp.sty[hp.m - 1], 8.5);
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(hp.sx[0], hp.sy[0]);
+        for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
+        ctx.closePath();
+
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.fill();
+
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.shadowColor = 'rgba(255, 255, 255, 0.9)';
+        ctx.shadowBlur = 12;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+
+        if (hp.bArea > 90) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+          ctx.lineWidth = 1.4;
+          traceSmoothCurve(ctx, hp.stx, hp.sty, hp.m);
+          ctx.stroke();
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+          drawArrowHead(ctx, hp.stx[hp.m - 2], hp.sty[hp.m - 2], hp.stx[hp.m - 1], hp.sty[hp.m - 1], 5.5);
+        }
+
+        ctx.beginPath();
+        ctx.arc(hp.scx, hp.scy, 2.8, 0, Math.PI * 2);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fill();
+      }
       if (clipSplit) ctx.restore();
     }
 
@@ -1136,8 +1379,10 @@ export class DelugeEngine {
     ctx.globalCompositeOperation = 'source-over';
   }
 
-  private drawGroupFloods(
+  /** Surface mode: glowing contour perimeters + faint aquatic wash under screen compositing. */
+  private drawGroupSurface(
     grp: number,
+    layerWeight: number,
     dimMul: number,
     lineScale: number,
     fillBase: number,
@@ -1152,9 +1397,11 @@ export class DelugeEngine {
     const byType = this.colorBy === 'type';
     const gBaselineY = this.geos[grp]?.ty0 * z + ty;
 
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineJoin = 'round';
+
     for (const p of this.floods) {
       if (p.grp !== grp || p.alpha < 0.003 || p === this.hovered) continue;
-      // Viewport cull for fast zoomed-in panning
       if (p.bMaxX < -20 || p.bMinX > W + 20 || p.bMaxY < -20 || p.bMinY > H + 20) continue;
 
       let bloom = 1;
@@ -1163,7 +1410,6 @@ export class DelugeEngine {
         if (pl.clock < p.t) continue;
         const f = clamp01((pl.clock - p.t) / durY);
         bloom = easeOutCubic(f);
-        // Subtle incandescent bloom when a flood first appears, settling to normal rest intensity
         flash = 1 + (1 - f) * 0.9;
       } else if (this.intro < 1) {
         bloom = easeOutCubic(this.intro);
@@ -1171,9 +1417,8 @@ export class DelugeEngine {
 
       const sevBoost = p.f.sev === 2 ? 1.38 : p.f.sev === 1.5 ? 1.15 : 0.88;
       const color = byType ? p.typeCol : p.magCol;
-      const base = p.alpha * dimMul * sevBoost * flash;
+      const base = p.alpha * dimMul * sevBoost * flash * layerWeight;
 
-      // Subtle vertical stem in Timeline mode connecting footprint to its onset date on the baseline
       if (wT > 0.25 && p.f.sev >= 1.5) {
         ctx.globalAlpha = Math.min(0.28, base * lineScale * 0.16 * wT);
         ctx.strokeStyle = color;
@@ -1198,7 +1443,6 @@ export class DelugeEngine {
       }
       ctx.closePath();
 
-      // Delicate bathymetric interior wash
       const fAlpha = Math.min(0.32, fillBase * base);
       if (fAlpha > 0.004) {
         ctx.fillStyle = color;
@@ -1206,7 +1450,6 @@ export class DelugeEngine {
         ctx.fill();
       }
 
-      // Glowing contour outline
       const sAlpha = Math.min(0.95, (0.28 + 0.52 * p.magNorm) * base * lineScale);
       ctx.globalAlpha = sAlpha;
       ctx.strokeStyle = color;
@@ -1215,12 +1458,223 @@ export class DelugeEngine {
     }
   }
 
+  /** Trajectory mode: smooth quadratic curved streamlines tapering by valley width, flowing upstream -> downstream. */
+  private drawGroupTrajectory(
+    grp: number,
+    layerWeight: number,
+    dimMul: number,
+    lineScale: number,
+    widthScale: number,
+    wO: number,
+    wM: number,
+    wT: number,
+    z: number,
+    ty: number,
+  ): void {
+    const { ctx, W, H } = this;
+    const pl = this.play;
+    const durY = pl.dur * pl.rate;
+    const byType = this.colorBy === 'type';
+    const gBaselineY = this.geos[grp]?.ty0 * z + ty;
+
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineCap = 'butt';
+    ctx.lineJoin = 'round';
+    const trajBoost = (1.35 + wO * 0.15) * lineScale;
+
+    for (const p of this.floods) {
+      if (p.grp !== grp || p.alpha < 0.003 || p === this.hovered) continue;
+      if (p.tbMaxX < -20 || p.tbMinX > W + 20 || p.tbMaxY < -20 || p.tbMinY > H + 20) continue;
+
+      let lastSeg = p.m - 1;
+      let growing = false;
+      if (pl.active) {
+        if (pl.clock < p.t) continue;
+        const f = clamp01((pl.clock - p.t) / durY);
+        lastSeg = f * (p.m - 1);
+        growing = f < 1;
+      } else if (this.intro < 1) {
+        lastSeg = easeOutCubic(this.intro) * (p.m - 1);
+      }
+
+      const sevBoost = p.f.sev === 2 ? 1.42 : p.f.sev === 1.5 ? 1.18 : 0.9;
+      const color = byType ? p.typeCol : p.magCol;
+      const base = p.alpha * dimMul * sevBoost * layerWeight;
+
+      if (wT > 0.25 && p.f.sev >= 1.5) {
+        ctx.globalAlpha = Math.min(0.24, base * trajBoost * 0.12 * wT);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 0.7 * widthScale;
+        ctx.beginPath();
+        ctx.moveTo(p.stx[0], gBaselineY);
+        ctx.lineTo(p.stx[0], p.sty[0]);
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle = color;
+      // Draw smooth midpoint quadratic segments so curved outer trajectories have zero polygonal kinks
+      const m = p.m;
+      for (let k = 1; k < m; k++) {
+        if (k - 1 >= lastSeg) break;
+        const frac = Math.min(1, lastSeg - (k - 1));
+        const prog = k / (m - 1);
+        const dirFade = 0.34 + 0.66 * prog;
+        const wLocal = (p.twNorm[k - 1] + p.twNorm[k]) * 0.5;
+        ctx.globalAlpha = Math.min(0.95, (0.28 + 0.54 * p.magNorm) * dirFade * base * trajBoost);
+        ctx.lineWidth = (0.7 + 1.5 * wLocal * (0.6 + 0.4 * p.magNorm)) * widthScale;
+
+        const sx0 = k === 1 ? p.stx[0] : (p.stx[k - 2] + p.stx[k - 1]) * 0.5;
+        const sy0 = k === 1 ? p.sty[0] : (p.sty[k - 2] + p.sty[k - 1]) * 0.5;
+        const cpx = p.stx[k - 1];
+        const cpy = p.sty[k - 1];
+        const sx1 = k === m - 1 ? p.stx[k] : (p.stx[k - 1] + p.stx[k]) * 0.5;
+        const sy1 = k === m - 1 ? p.sty[k] : (p.sty[k - 1] + p.sty[k]) * 0.5;
+
+        ctx.beginPath();
+        ctx.moveTo(sx0, sy0);
+        if (frac >= 0.999) {
+          ctx.quadraticCurveTo(cpx, cpy, sx1, sy1);
+        } else {
+          // Subdivide quadratic curve at parameter frac
+          const qx = sx0 + (cpx - sx0) * frac;
+          const qy = sy0 + (cpy - sy0) * frac;
+          const rx = cpx + (sx1 - cpx) * frac;
+          const ry = cpy + (sy1 - cpy) * frac;
+          ctx.quadraticCurveTo(qx, qy, qx + (rx - qx) * frac, qy + (ry - qy) * frac);
+        }
+        ctx.stroke();
+      }
+
+      if (growing) {
+        const k = Math.min(m - 2, Math.floor(lastSeg));
+        const fr = lastSeg - k;
+        const hx = p.stx[k] + (p.stx[k + 1] - p.stx[k]) * fr;
+        const hy = p.sty[k] + (p.sty[k + 1] - p.sty[k]) * fr;
+        ctx.globalAlpha = Math.min(1, 0.95 * p.alpha * layerWeight);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 1.8 * widthScale, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (wM + wO > 0.3 && p.f.sev >= 1.5) {
+        const ex = p.stx[m - 1];
+        const ey = p.sty[m - 1];
+        ctx.globalAlpha = Math.min(0.85, base * trajBoost * 0.72);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 1.5 * widthScale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  /**
+   * Depth mode: layered bathymetric fills sorted shallowest -> deepest so dark shallow floods
+   * form an abyssal base while bright deep extreme floods crest luminously on top.
+   */
+  private drawGroupDepth(
+    grp: number,
+    layerWeight: number,
+    dimMul: number,
+    density: number,
+    widthScale: number,
+    wO: number,
+    wT: number,
+    z: number,
+    ty: number,
+  ): void {
+    const { ctx, W, H } = this;
+    const pl = this.play;
+    const durY = pl.dur * pl.rate;
+    const byType = this.colorBy === 'type';
+    const gBaselineY = this.geos[grp]?.ty0 * z + ty;
+
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.lineJoin = 'round';
+    const depthAlphaBase = Math.min(0.82, Math.max(0.14, density * 0.55) * this.intensity * (wO > 0.5 ? 0.62 : 1.05));
+
+    for (const p of this.floodsByDepth) {
+      if (p.grp !== grp || p.alpha < 0.003 || p === this.hovered) continue;
+      if (p.bMaxX < -20 || p.bMinX > W + 20 || p.bMaxY < -20 || p.bMinY > H + 20) continue;
+
+      let bloom = 1;
+      if (pl.active) {
+        if (pl.clock < p.t) continue;
+        bloom = easeOutCubic(clamp01((pl.clock - p.t) / durY));
+      } else if (this.intro < 1) {
+        bloom = easeOutCubic(this.intro);
+      }
+
+      const d = p.f.depth;
+      const base = p.alpha * dimMul * layerWeight;
+      const outerCol = byType ? p.typeDepthOuter : p.depthOuter;
+      const midCol = byType ? p.typeDepthMid : p.depthMid;
+      const coreCol = byType ? p.typeDepthCore : p.depthCore;
+      const cx = p.scx;
+      const cy = p.scy;
+
+      if (wT > 0.25 && d >= 0.55) {
+        ctx.globalAlpha = Math.min(0.28, base * depthAlphaBase * 0.35 * wT);
+        ctx.strokeStyle = coreCol;
+        ctx.lineWidth = 0.7 * widthScale;
+        ctx.beginPath();
+        ctx.moveTo(cx, gBaselineY);
+        ctx.lineTo(cx, lerp(gBaselineY, cy, bloom));
+        ctx.stroke();
+      }
+
+      ctx.beginPath();
+      if (bloom >= 0.999) {
+        ctx.moveTo(p.sx[0], p.sy[0]);
+        for (let i = 1; i < p.n; i++) ctx.lineTo(p.sx[i], p.sy[i]);
+      } else {
+        ctx.moveTo(cx + (p.sx[0] - cx) * bloom, cy + (p.sy[0] - cy) * bloom);
+        for (let i = 1; i < p.n; i++) {
+          ctx.lineTo(cx + (p.sx[i] - cx) * bloom, cy + (p.sy[i] - cy) * bloom);
+        }
+      }
+      ctx.closePath();
+      ctx.fillStyle = outerCol;
+      ctx.globalAlpha = Math.min(0.78, depthAlphaBase * (0.45 + 0.55 * d) * base);
+      ctx.fill();
+
+      ctx.strokeStyle = midCol;
+      ctx.globalAlpha = Math.min(0.65, depthAlphaBase * (0.35 + 0.55 * d) * base);
+      ctx.lineWidth = 0.75 * widthScale;
+      ctx.stroke();
+
+      if (p.bArea > 110) {
+        const s2 = 0.68 * bloom;
+        ctx.beginPath();
+        ctx.moveTo(cx + (p.sx[0] - cx) * s2, cy + (p.sy[0] - cy) * s2);
+        for (let i = 1; i < p.n; i++) {
+          ctx.lineTo(cx + (p.sx[i] - cx) * s2, cy + (p.sy[i] - cy) * s2);
+        }
+        ctx.closePath();
+        ctx.fillStyle = midCol;
+        ctx.globalAlpha = Math.min(0.75, depthAlphaBase * (0.4 + 0.6 * d) * base);
+        ctx.fill();
+      }
+
+      const s3 = 0.36 * bloom;
+      ctx.beginPath();
+      ctx.moveTo(cx + (p.sx[0] - cx) * s3, cy + (p.sy[0] - cy) * s3);
+      for (let i = 1; i < p.n; i++) {
+        ctx.lineTo(cx + (p.sx[i] - cx) * s3, cy + (p.sy[i] - cy) * s3);
+      }
+      ctx.closePath();
+      ctx.fillStyle = coreCol;
+      ctx.globalAlpha = Math.min(0.92, depthAlphaBase * (0.38 + 0.78 * d) * base);
+      ctx.fill();
+    }
+  }
+
   // ---------- view guides & axes ----------
 
-  /** Overlay mode: concentric area rings (real scale) + subtle principal-axis crosshairs. */
-  private drawOverlayGuides(alpha: number, wsR: number, wsE: number, s: number): void {
+  /** Overlay mode: concentric area rings (Surface/Depth) smoothly morphing to Headwater -> Downstream flow axis (Trajectory). */
+  private drawOverlayGuides(alpha: number, wsR: number, wsE: number, wTraj: number, s: number): void {
     const { ctx } = this;
     const { z, tx, ty } = this.cam;
+    const wRing = 1 - wTraj;
     ctx.save();
     ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
     ctx.lineWidth = 1;
@@ -1231,68 +1685,113 @@ export class DelugeEngine {
       const g = this.geos[h];
       const ox = g.cx * z + tx;
       const oy = g.cy * z + ty;
-
-      // Subtle major/minor axis crosshairs
       const span = Math.min(g.vw, g.vh) * 0.42 * z;
-      ctx.setLineDash([2, 8]);
-      ctx.strokeStyle = '#94A3B8';
-      ctx.globalAlpha = a * 0.16;
-      ctx.beginPath();
-      ctx.moveTo(ox - span, oy);
-      ctx.lineTo(ox + span, oy);
-      ctx.moveTo(ox, oy - span * 0.72);
-      ctx.lineTo(ox, oy + span * 0.72);
-      ctx.stroke();
 
-      // Real-area calibrated concentric area circles
-      if (wsR > 0.02) {
-        ctx.setLineDash([3, 7]);
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'bottom';
-        for (const areaKm2 of OVERLAY_AREA_RINGS_KM2) {
-          const rKm = Math.sqrt(areaKm2 / Math.PI);
-          const r = rKm * this.dim.kO * z;
-          if (r < 14 || r > Math.max(g.vw, g.vh) * 0.72 * z) continue;
-          ctx.globalAlpha = a * wsR * 0.24;
-          ctx.strokeStyle = '#94A3B8';
+      // Surface / Depth guides: concentric area rings & centered crosshairs
+      if (wRing > 0.02) {
+        const ar = a * wRing;
+        ctx.setLineDash([2, 8]);
+        ctx.strokeStyle = '#94A3B8';
+        ctx.globalAlpha = ar * 0.22;
+        ctx.beginPath();
+        ctx.moveTo(ox - span, oy);
+        ctx.lineTo(ox + span, oy);
+        ctx.moveTo(ox, oy - span * 0.72);
+        ctx.lineTo(ox, oy + span * 0.72);
+        ctx.stroke();
+
+        if (wsR > 0.02) {
+          ctx.setLineDash([3, 7]);
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'bottom';
+          for (const areaKm2 of OVERLAY_AREA_RINGS_KM2) {
+            const rKm = Math.sqrt(areaKm2 / Math.PI);
+            const r = rKm * this.dim.kO * z;
+            if (r < 14 || r > Math.max(g.vw, g.vh) * 0.72 * z) continue;
+            ctx.globalAlpha = ar * wsR * 0.34;
+            ctx.strokeStyle = '#CBD5E1';
+            ctx.beginPath();
+            ctx.arc(ox, oy, r, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.globalAlpha = ar * wsR * 0.92;
+            ctx.fillStyle = '#E2E8F0';
+            const lbl = areaKm2 >= 1_000_000 ? `${areaKm2 / 1_000_000}M KM²` : `${areaKm2 / 1_000}K KM²`;
+            ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
+            ctx.shadowBlur = 4;
+            ctx.fillText(lbl, ox + 6, oy - r - 3);
+            ctx.shadowBlur = 0;
+          }
+        }
+
+        if (wsE > 0.02) {
+          const r = this.dim.peqO * z;
+          ctx.setLineDash([3, 7]);
+          ctx.globalAlpha = ar * wsE * 0.34;
+          ctx.strokeStyle = '#CBD5E1';
           ctx.beginPath();
           ctx.arc(ox, oy, r, 0, Math.PI * 2);
           ctx.stroke();
-          ctx.globalAlpha = a * wsR * 0.75;
-          ctx.fillStyle = '#CBD5E1';
-          const lbl = areaKm2 >= 1_000_000 ? `${areaKm2 / 1_000_000}M KM²` : `${areaKm2 / 1_000}K KM²`;
-          ctx.fillText(lbl, ox + 6, oy - r - 3);
+          ctx.globalAlpha = ar * wsE * 0.85;
+          ctx.fillStyle = '#E2E8F0';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'bottom';
+          ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
+          ctx.shadowBlur = 4;
+          ctx.fillText('EQUAL AREA CIRCLE', ox + 6, oy - r - 4);
+          ctx.shadowBlur = 0;
         }
-      }
 
-      // Equal-area reference circle
-      if (wsE > 0.02) {
-        const r = this.dim.peqO * z;
-        ctx.setLineDash([3, 7]);
-        ctx.globalAlpha = a * wsE * 0.24;
-        ctx.strokeStyle = '#94A3B8';
+        ctx.setLineDash([]);
+        ctx.globalAlpha = ar * 0.75;
+        ctx.fillStyle = '#E2E8F0';
         ctx.beginPath();
-        ctx.arc(ox, oy, r, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.globalAlpha = a * wsE * 0.65;
-        ctx.fillStyle = '#CBD5E1';
-        ctx.textAlign = 'left';
+        ctx.arc(ox, oy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = ar * 0.62;
+        ctx.textAlign = 'right';
         ctx.textBaseline = 'bottom';
-        ctx.fillText('EQUAL AREA CIRCLE', ox + 6, oy - r - 4);
+        ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
+        ctx.shadowBlur = 4;
+        ctx.fillText('PRINCIPAL AXIS  →', ox + span, oy - 5);
+        ctx.shadowBlur = 0;
       }
 
-      // Origin dot & axis caption
-      ctx.setLineDash([]);
-      ctx.globalAlpha = a * 0.65;
-      ctx.fillStyle = '#E2E8F0';
-      ctx.beginPath();
-      ctx.arc(ox, oy, 2.2, 0, Math.PI * 2);
-      ctx.fill();
+      // Trajectory flow guide: place labels cleanly at left/right panel edges outside the luminous core (matching Vortex Flow)
+      if (wTraj > 0.02) {
+        const at = a * wTraj;
+        const startX = (g.cx - g.vw * 0.34) * z + tx;
+        const endX = (g.cx + g.vw * 0.38) * z + tx;
+        ctx.setLineDash([2, 8]);
+        ctx.strokeStyle = '#94A3B8';
+        ctx.globalAlpha = at * 0.25;
+        ctx.beginPath();
+        ctx.moveTo(startX, oy);
+        ctx.lineTo(endX, oy);
+        ctx.stroke();
 
-      ctx.globalAlpha = a * 0.45;
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('PRINCIPAL AXIS  →', ox + span, oy - 5);
+        ctx.setLineDash([]);
+        ctx.globalAlpha = at * 0.9;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(startX, oy, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Edge-aligned labels clear of the central glowing trajectory bundle
+        const edgeL = g.cx - g.vw / 2 + 16;
+        const edgeR = g.cx + g.vw / 2 - 16;
+        const narrow = g.vw < 250;
+        ctx.globalAlpha = at * 0.78;
+        ctx.fillStyle = '#CBD5E1';
+        ctx.shadowColor = 'rgba(8, 9, 12, 0.95)';
+        ctx.shadowBlur = 5;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        ctx.fillText('HEADWATER', edgeL, oy);
+        ctx.textAlign = 'right';
+        ctx.fillText('DOWNSTREAM FLOW  →', edgeR, oy + (narrow ? 14 : 0));
+        ctx.shadowBlur = 0;
+      }
     }
     ctx.restore();
   }
@@ -1632,6 +2131,27 @@ export class DelugeEngine {
     }
     const px = ptr.x;
     const py = ptr.y;
+    const trajMode = this.curRenderWeight[1] > 0.5;
+
+    if (trajMode) {
+      const pad = 12;
+      let best: Prepared | null = null;
+      let bestD2 = 13 * 13;
+      for (const p of this.floods) {
+        if (!p.target || p.alpha < 0.5) continue;
+        if (px < p.tbMinX - pad || px > p.tbMaxX + pad || py < p.tbMinY - pad || py > p.tbMaxY + pad) continue;
+        for (let k = 1; k < p.m; k++) {
+          const d2 = segDist2(px, py, p.stx[k - 1], p.sty[k - 1], p.stx[k], p.sty[k]);
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            best = p;
+          }
+        }
+      }
+      this.setHover(best);
+      return;
+    }
+
     const pad = 10;
     const maxEdgeD2 = 11 * 11;
 
@@ -1644,7 +2164,6 @@ export class DelugeEngine {
       if (!p.target || p.alpha < 0.5) continue;
       if (px < p.bMinX - pad || px > p.bMaxX + pad || py < p.bMinY - pad || py > p.bMaxY + pad) continue;
 
-      // Check distance to polygon perimeter edges
       for (let i = 0; i < p.n; i++) {
         const j = (i + 1) % p.n;
         const d2 = segDist2(px, py, p.sx[i], p.sy[i], p.sx[j], p.sy[j]);
@@ -1654,16 +2173,50 @@ export class DelugeEngine {
         }
       }
 
-      // Also check point-in-polygon, preferring the smallest enclosing flood (lets users pick small floods inside large ones)
       if (p.bArea < bestInsideArea && pointInPoly(px, py, p.sx, p.sy, p.n)) {
         bestInsideArea = p.bArea;
         bestInside = p;
       }
     }
 
-    // Prefer a direct edge hit when very close (< 6px), otherwise smallest containing polygon, else nearest edge
     this.setHover(bestEdgeD2 < 36 ? bestEdge : bestInside ?? bestEdge);
   }
+}
+
+function traceSmoothCurve(ctx: CanvasRenderingContext2D, xs: Float32Array, ys: Float32Array, m: number): void {
+  ctx.beginPath();
+  ctx.moveTo(xs[0], ys[0]);
+  if (m === 2) {
+    ctx.lineTo(xs[1], ys[1]);
+    return;
+  }
+  for (let k = 1; k < m - 1; k++) {
+    const mx = (xs[k] + xs[k + 1]) * 0.5;
+    const my = (ys[k] + ys[k + 1]) * 0.5;
+    ctx.quadraticCurveTo(xs[k], ys[k], mx, my);
+  }
+  ctx.lineTo(xs[m - 1], ys[m - 1]);
+}
+
+function drawArrowHead(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  size: number,
+): void {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  if (dx * dx + dy * dy < 1e-4) return;
+  const ang = Math.atan2(dy, dx);
+  const spread = 0.45;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x1 - size * Math.cos(ang - spread), y1 - size * Math.sin(ang - spread));
+  ctx.lineTo(x1 - size * Math.cos(ang + spread), y1 - size * Math.sin(ang + spread));
+  ctx.closePath();
+  ctx.fill();
 }
 
 function segDist2(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {

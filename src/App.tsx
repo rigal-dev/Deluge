@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { DelugeEngine, MAG_COLORS } from './engine';
+import { DelugeEngine, DEPTH_COLORS, depthColor, MAG_COLORS } from './engine';
 import { generateMockFloods } from './mock';
 import {
   FLOOD_TYPE_META,
@@ -13,6 +13,7 @@ import {
   type FloodType,
   type LayoutMode,
   type RegionFilter,
+  type RenderMode,
   type ScaleMode,
   type Severity,
   type SplitKey,
@@ -140,6 +141,12 @@ const VIEW_OPTIONS = [
   { value: 'map', label: 'Map' },
 ] as const satisfies ReadonlyArray<{ value: ViewMode; label: string }>;
 
+const RENDER_OPTIONS = [
+  { value: 'surface', label: 'Surface' },
+  { value: 'trajectory', label: 'Trajectory' },
+  { value: 'depth', label: 'Depth' },
+] as const satisfies ReadonlyArray<{ value: RenderMode; label: string }>;
+
 const SCALE_OPTIONS = [
   { value: 'real', label: 'Real area' },
   { value: 'equal', label: 'Equal size' },
@@ -184,6 +191,17 @@ const MAG_LEGEND = [
   { color: MAG_COLORS.ext, label: 'M 7.5+' },
 ];
 
+const DEPTH_LEGEND = [
+  { color: DEPTH_COLORS.shallow, label: 'Shallow' },
+  { color: DEPTH_COLORS.moderate, label: 'Moderate' },
+  { color: DEPTH_COLORS.deep, label: 'Deep' },
+  { color: DEPTH_COLORS.extreme, label: 'Extreme' },
+];
+
+function depthLabel(d: number): string {
+  return d >= 0.78 ? 'Extreme' : d >= 0.54 ? 'Deep' : d >= 0.34 ? 'Moderate' : 'Shallow';
+}
+
 function formatCompact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 1 : 2)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(0)}K`;
@@ -199,6 +217,7 @@ export default function App() {
   const [data, setData] = useState<Flood[]>([]);
   const [status, setStatus] = useState<DataStatus>('loading');
   const [mode, setMode] = useState<ViewMode>('overlay');
+  const [render, setRender] = useState<RenderMode>('surface');
   const [layout, setLayout] = useState<LayoutMode>('unified');
   const [splitBy, setSplitBy] = useState<SplitKey>('type');
   const [scale, setScale] = useState<ScaleMode>('real');
@@ -297,7 +316,7 @@ export default function App() {
   // Push data before view so filters and groups apply immediately
   useEffect(() => {
     engineRef.current?.setData(data);
-    engineRef.current?.setView({ mode, layout, splitBy, scale, colorBy, filters });
+    engineRef.current?.setView({ mode, render, layout, splitBy, scale, colorBy, filters });
     if (data.length > 0 && !autoPlayedRef.current) {
       autoPlayedRef.current = true;
       const sp = SPEED_OPTIONS[speedIdx];
@@ -308,8 +327,8 @@ export default function App() {
   }, [data]);
 
   useEffect(() => {
-    engineRef.current?.setView({ mode, layout, splitBy, scale, colorBy, filters });
-  }, [mode, layout, splitBy, scale, colorBy, filters]);
+    engineRef.current?.setView({ mode, render, layout, splitBy, scale, colorBy, filters });
+  }, [mode, render, layout, splitBy, scale, colorBy, filters]);
 
   useEffect(() => {
     engineRef.current?.setIntensity(intensity);
@@ -344,7 +363,7 @@ export default function App() {
     const tip = tooltipRef.current;
     if (!tip) return;
     const w = tip.offsetWidth || 264;
-    const h = Math.max(tip.offsetHeight, 250);
+    const h = Math.max(tip.offsetHeight, 290);
     const pad = 12;
     const x = Math.max(pad, Math.min(clientX + 18, window.innerWidth - w - pad));
     const fitsBelow = clientY + 18 + h + pad <= window.innerHeight;
@@ -388,14 +407,20 @@ export default function App() {
   const onYearMin = (v: number) => setYearMin(Math.min(v, yearMax));
   const onYearMax = (v: number) => setYearMax(Math.max(v, yearMin));
 
-  const scaleDescription =
-    mode === 'map'
-      ? 'Map shows true geographic floodplains; sizing modes apply to the other views.'
-      : scale === 'real'
-        ? 'True footprint area in square kilometres, aligned along each flood’s principal axis.'
-        : scale === 'equal'
-          ? 'Every footprint rescaled to identical area to compare pure basin morphology.'
-          : 'Every footprint scaled by √duration so prolonged floods expand beyond flash events.';
+  const shapeDescription =
+    render === 'trajectory'
+      ? mode === 'overlay'
+        ? 'Curved medial flow paths from shared headwaters; width tracks floodplain breadth.'
+        : 'Curved medial flow trajectories oriented upstream → downstream across each basin.'
+      : render === 'depth'
+        ? 'Bathymetric shading from dark shallows to bright deep cores (est. from severity & duration).'
+        : mode === 'map'
+          ? 'True geographic floodplains over Natural Earth land outlines.'
+          : scale === 'real'
+            ? 'True footprint area in km², aligned along each flood’s principal axis.'
+            : scale === 'equal'
+              ? 'Every footprint rescaled to identical area to compare pure basin morphology.'
+              : 'Every footprint scaled by √duration so prolonged floods expand beyond flash events.';
 
   return (
     <main
@@ -574,13 +599,14 @@ export default function App() {
         onPointerDown={(e) => e.stopPropagation()}
         onPointerEnter={onPointerLeave}
       >
-        <div className="space-y-4">
+        <div className="space-y-3.5">
           <Section title="Shape">
             <Segmented label="View" value={mode} options={VIEW_OPTIONS} onChange={setMode} />
+            <Segmented label="Layer" value={render} options={RENDER_OPTIONS} onChange={setRender} />
             <div className={`transition-opacity ${mode === 'map' ? 'opacity-35' : ''}`}>
               <Segmented label="Scale" value={scale} options={SCALE_OPTIONS} onChange={setScale} />
             </div>
-            <p className="text-[10px] leading-snug text-slate-500">{scaleDescription}</p>
+            <p className="text-[10px] leading-snug text-slate-500">{shapeDescription}</p>
           </Section>
 
           <Section title="Layout">
@@ -754,7 +780,19 @@ export default function App() {
           </Section>
 
           <Section title="Color & intensity">
-            <Segmented label="Color" value={colorBy} options={COLOR_OPTIONS} onChange={setColorBy} />
+            <Segmented
+              label="Color"
+              value={colorBy}
+              options={
+                render === 'depth'
+                  ? [
+                      { value: 'magnitude', label: 'Bathymetry' },
+                      { value: 'type', label: 'Flood type' },
+                    ]
+                  : COLOR_OPTIONS
+              }
+              onChange={setColorBy}
+            />
             <div className="flex items-center gap-2 pt-1 font-mono text-[10px] text-slate-500">
               <span>softer</span>
               <input
@@ -774,8 +812,20 @@ export default function App() {
             </div>
           </Section>
 
-          <footer className="space-y-2.5 border-t border-white/10 pt-4">
-            {colorBy === 'magnitude' ? (
+          <footer className="space-y-2 border-t border-white/10 pt-3.5">
+            {render === 'depth' && colorBy === 'magnitude' ? (
+              <div className="flex items-center justify-between gap-2">
+                {DEPTH_LEGEND.map((l) => (
+                  <div key={l.label} className="flex items-center gap-1.5 whitespace-nowrap text-[10px] text-slate-400">
+                    <span
+                      className="h-2 w-2.5 rounded-sm ring-1 ring-white/15"
+                      style={{ background: l.color }}
+                    />
+                    {l.label}
+                  </div>
+                ))}
+              </div>
+            ) : colorBy === 'magnitude' ? (
               <div className="flex items-center justify-between gap-2">
                 {MAG_LEGEND.map((l) => (
                   <div key={l.label} className="flex items-center gap-1.5 whitespace-nowrap text-[10px] text-slate-400">
@@ -788,19 +838,26 @@ export default function App() {
                 ))}
               </div>
             ) : (
-              <div className="grid grid-cols-3 gap-x-2 gap-y-1.5">
-                {FLOOD_TYPES.map((t) => {
-                  const meta = FLOOD_TYPE_META[t];
-                  return (
-                    <div key={t} className="flex items-center gap-1.5 whitespace-nowrap text-[10px] text-slate-400">
-                      <span
-                        className="h-[3px] w-2.5 shrink-0 rounded-full"
-                        style={{ background: meta.color, boxShadow: `0 0 8px ${meta.color}` }}
-                      />
-                      <span className="truncate">{meta.legend}</span>
-                    </div>
-                  );
-                })}
+              <div className="space-y-1">
+                <div className="grid grid-cols-3 gap-x-2 gap-y-1.5">
+                  {FLOOD_TYPES.map((t) => {
+                    const meta = FLOOD_TYPE_META[t];
+                    return (
+                      <div key={t} className="flex items-center gap-1.5 whitespace-nowrap text-[10px] text-slate-400">
+                        <span
+                          className="h-[3px] w-2.5 shrink-0 rounded-full"
+                          style={{ background: meta.color, boxShadow: `0 0 8px ${meta.color}` }}
+                        />
+                        <span className="truncate">{meta.legend}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {render === 'depth' && (
+                  <div className="font-mono text-[9.5px] text-slate-500">
+                    darker = shallower · lighter = deeper core
+                  </div>
+                )}
               </div>
             )}
             <div className="flex items-center justify-between font-mono text-[10px] text-slate-500">
@@ -855,6 +912,17 @@ export default function App() {
             <dl className="mt-3 space-y-1.5 border-t border-white/10 pt-3 font-mono text-xs">
               <Row k="Affected area" v={`${hovered.area.toLocaleString()} km²`} />
               <Row k="Duration" v={`${hovered.dur} ${hovered.dur === 1 ? 'day' : 'days'}`} />
+              <Row k="Trajectory" v={`${hovered.len.toLocaleString()} km (${hovered.sinu.toFixed(2)}×)`} />
+              <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                <dt className="text-slate-500">Est. depth</dt>
+                <dd className="flex items-center gap-1.5 text-right text-slate-100">
+                  <span
+                    className="h-2 w-2 rounded-sm ring-1 ring-white/20"
+                    style={{ background: depthColor(hovered.depth) }}
+                  />
+                  {`${depthLabel(hovered.depth)} · ${hovered.depth.toFixed(2)}`}
+                </dd>
+              </div>
               <Row k="Magnitude" v={`M ${hovered.mag.toFixed(2)} · ${SEVERITY_META[hovered.sev].label}`} />
               <Row k="Displaced" v={hovered.disp > 0 ? formatCompact(hovered.disp) : '—'} />
               <Row k="Fatalities" v={hovered.dead > 0 ? hovered.dead.toLocaleString() : '—'} />
@@ -869,7 +937,7 @@ export default function App() {
 
 function Row({ k, v }: { k: string; v: string }) {
   return (
-    <div className="flex justify-between gap-2">
+    <div className="flex justify-between gap-2 whitespace-nowrap">
       <dt className="text-slate-500">{k}</dt>
       <dd className="text-right text-slate-100">{v}</dd>
     </div>
