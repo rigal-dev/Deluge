@@ -4,6 +4,9 @@
   "version": "1.0.0",
   "description": "Deluge: Morphology of Global Floods. An interactive visualization of global flood footprints, hydrological regimes, and impact, 1985–2019.",
   "keywords": ["floods", "hydrology", "DFO", "Dartmouth Flood Observatory", "data-visualization", "canvas", "react"],
+  "homepage": "https://rigal-dev.github.io/Deluge/",
+  "repository": { "type": "git", "url": "git+https://github.com/rigal-dev/Deluge.git" },
+  "bugs": { "url": "https://github.com/rigal-dev/Deluge/issues" },
   "type": "module",
   "scripts": {
     "dev": "vite",

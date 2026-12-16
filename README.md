@@ -2,6 +2,8 @@
 
 An interactive visualization of **4,825 global flood footprints (1985–2019)** from the **Dartmouth Flood Observatory Global Active Archive of Large Flood Events**. Every flood is rendered as its real geographic inundation contour with bathymetric `screen` glow, morphing smoothly across five analytical views and nine split dimensions.
 
+**Live demo:** https://rigal-dev.github.io/Deluge/
+
 ## Features
 
 - **4,825 real flood footprints** from the Dartmouth Flood Observatory (1985–2019) across six continents and six hydrological flood types:
