@@ -1310,7 +1310,7 @@ export class DelugeEngine {
       this.drawOverlayGuides(wO * ax, wsR, wsE, wTraj, s);
     }
 
-    // Hovered flood isolated in crisp luminous white
+    // Hovered flood: subtle bathymetric depth gradient + refined edge line and gentle glow
     const hp = this.hovered;
     if (hp && hp.alpha > 0.003) {
       if (clipSplit) {
@@ -1320,63 +1320,101 @@ export class DelugeEngine {
       ctx.globalCompositeOperation = 'source-over';
       ctx.globalAlpha = 1;
 
+      const d = hp.f.depth;
+      const byType = this.colorBy === 'type';
+      const coreCol = byType ? hp.typeDepthCore : hp.depthCore;
+      const midCol = byType ? hp.typeDepthMid : hp.depthMid;
+      const outerCol = byType ? hp.typeDepthOuter : hp.depthOuter;
+      const gradR = Math.max(10, Math.hypot(hp.bMaxX - hp.bMinX, hp.bMaxY - hp.bMinY) * 0.54);
+
+      const makeDepthGrad = (scaleAlpha: number): CanvasGradient => {
+        const grad = ctx.createRadialGradient(hp.scx, hp.scy, 0, hp.scx, hp.scy, gradR);
+        grad.addColorStop(0, rgbWithAlpha(coreCol, (0.26 + 0.24 * d) * scaleAlpha));
+        grad.addColorStop(0.48, rgbWithAlpha(midCol, (0.16 + 0.14 * d) * scaleAlpha));
+        grad.addColorStop(1, rgbWithAlpha(outerCol, (0.11 + 0.08 * d) * scaleAlpha));
+        return grad;
+      };
+
       if (wTraj > 0.5) {
         ctx.save();
-        ctx.setLineDash([4, 5]);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
-        ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(hp.sx[0], hp.sy[0]);
         for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
         ctx.closePath();
+        ctx.fillStyle = makeDepthGrad(0.72);
         ctx.fill();
+        ctx.setLineDash([4, 5]);
+        ctx.strokeStyle = 'rgba(226, 244, 255, 0.28)';
+        ctx.lineWidth = 0.85;
         ctx.stroke();
         ctx.restore();
 
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.shadowColor = 'rgba(255, 255, 255, 0.9)';
-        ctx.shadowBlur = 12;
-        ctx.lineWidth = 2.6;
+        ctx.strokeStyle = 'rgba(240, 249, 255, 0.94)';
+        ctx.shadowColor = 'rgba(186, 230, 253, 0.45)';
+        ctx.shadowBlur = 5;
+        ctx.lineWidth = 1.85;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         traceSmoothCurve(ctx, hp.stx, hp.sty, hp.m);
         ctx.stroke();
         ctx.shadowBlur = 0;
 
-        ctx.fillStyle = '#FFFFFF';
+        ctx.fillStyle = 'rgba(240, 249, 255, 0.95)';
         ctx.beginPath();
-        ctx.arc(hp.stx[0], hp.sty[0], 3.2, 0, Math.PI * 2);
+        ctx.arc(hp.stx[0], hp.sty[0], 2.5, 0, Math.PI * 2);
         ctx.fill();
-        drawArrowHead(ctx, hp.stx[hp.m - 2], hp.sty[hp.m - 2], hp.stx[hp.m - 1], hp.sty[hp.m - 1], 8.5);
+        drawArrowHead(ctx, hp.stx[hp.m - 2], hp.sty[hp.m - 2], hp.stx[hp.m - 1], hp.sty[hp.m - 1], 6.5);
       } else {
+        // Full flood footprint filled with a subtle radial bathymetric depth gradient
         ctx.beginPath();
         ctx.moveTo(hp.sx[0], hp.sy[0]);
         for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
         ctx.closePath();
 
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.fillStyle = makeDepthGrad(1);
         ctx.fill();
 
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.shadowColor = 'rgba(255, 255, 255, 0.9)';
-        ctx.shadowBlur = 12;
-        ctx.lineWidth = 2.2;
+        // Subtle inner bathymetric depth contour ring for medium/large footprints
+        if (hp.bArea > 450) {
+          ctx.save();
+          ctx.beginPath();
+          const sIn = 0.56;
+          ctx.moveTo(hp.scx + (hp.sx[0] - hp.scx) * sIn, hp.scy + (hp.sy[0] - hp.scy) * sIn);
+          for (let i = 1; i < hp.n; i++) {
+            ctx.lineTo(hp.scx + (hp.sx[i] - hp.scx) * sIn, hp.scy + (hp.sy[i] - hp.scy) * sIn);
+          }
+          ctx.closePath();
+          ctx.strokeStyle = rgbWithAlpha(coreCol, 0.16 + 0.16 * d);
+          ctx.lineWidth = 0.65;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Refined thin perimeter edge with gentle glow
+        ctx.beginPath();
+        ctx.moveTo(hp.sx[0], hp.sy[0]);
+        for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
+        ctx.closePath();
+        ctx.strokeStyle = 'rgba(226, 244, 255, 0.88)';
+        ctx.shadowColor = 'rgba(186, 230, 253, 0.38)';
+        ctx.shadowBlur = 4;
+        ctx.lineWidth = 1.15;
         ctx.stroke();
         ctx.shadowBlur = 0;
 
+        // Delicate inner curved flow trajectory + directional arrow
         if (hp.bArea > 90) {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
-          ctx.lineWidth = 1.4;
+          ctx.strokeStyle = 'rgba(240, 249, 255, 0.58)';
+          ctx.lineWidth = 1.0;
           traceSmoothCurve(ctx, hp.stx, hp.sty, hp.m);
           ctx.stroke();
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-          drawArrowHead(ctx, hp.stx[hp.m - 2], hp.sty[hp.m - 2], hp.stx[hp.m - 1], hp.sty[hp.m - 1], 5.5);
+          ctx.fillStyle = 'rgba(240, 249, 255, 0.78)';
+          drawArrowHead(ctx, hp.stx[hp.m - 2], hp.sty[hp.m - 2], hp.stx[hp.m - 1], hp.sty[hp.m - 1], 4.8);
         }
 
         ctx.beginPath();
-        ctx.arc(hp.scx, hp.scy, 2.8, 0, Math.PI * 2);
-        ctx.fillStyle = '#FFFFFF';
+        ctx.arc(hp.scx, hp.scy, 2.0, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(240, 249, 255, 0.9)';
         ctx.fill();
       }
       if (clipSplit) ctx.restore();
@@ -2188,6 +2226,10 @@ export class DelugeEngine {
 
     this.setHover(bestEdgeD2 < 36 ? bestEdge : bestInside ?? bestEdge);
   }
+}
+
+function rgbWithAlpha(rgb: string, alpha: number): string {
+  return `rgba${rgb.slice(3, -1)},${alpha.toFixed(3)})`;
 }
 
 function traceSmoothCurve(ctx: CanvasRenderingContext2D, xs: Float32Array, ys: Float32Array, m: number): void {
