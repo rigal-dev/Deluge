@@ -753,9 +753,14 @@ export class DelugeEngine {
     const mx = new Float32Array(n);
     const my = new Float32Array(n);
 
-    // Rotate polygon by -f.ang so its principal major axis is horizontal
+    // Rotate polygon and trajectory by -f.ang so major axis is horizontal and flow runs upstream (-x) -> downstream (+x)
     const ca = Math.cos(-f.ang);
     const sa = Math.sin(-f.ang);
+    const m = f.tx.length;
+    const rx0 = f.tx[0] * ca - f.ty[0] * sa;
+    const rxLast = f.tx[m - 1] * ca - f.ty[m - 1] * sa;
+    const flipX = rxLast < rx0 ? -1 : 1;
+
     let rMax = 1;
     let polyArea2 = 0;
 
@@ -766,8 +771,8 @@ export class DelugeEngine {
     for (let i = 0; i < n; i++) {
       const xi = f.x[i];
       const yi = f.y[i];
-      const rx = xi * ca - yi * sa;
-      const ry = xi * sa + yi * ca;
+      const rx = (xi * ca - yi * sa) * flipX;
+      const ry = (xi * sa + yi * ca) * flipX;
       px[i] = rx;
       py[i] = ry;
       const r = Math.hypot(rx, ry);
@@ -783,8 +788,7 @@ export class DelugeEngine {
     const polyArea = Math.max(10, Math.abs(polyArea2) * 0.5);
     const rNorm = Math.max(3, Math.sqrt(polyArea / Math.PI));
 
-    // Trajectory spine (10 stations upstream -> downstream)
-    const m = f.tx.length;
+    // Trajectory spine (10 stations upstream -> downstream) in the exact same frame as px/py
     const ptx = new Float32Array(m);
     const pty = new Float32Array(m);
     const atx = new Float32Array(m);
@@ -792,11 +796,6 @@ export class DelugeEngine {
     const mtx = new Float32Array(m);
     const mty = new Float32Array(m);
     const twNorm = new Float32Array(m);
-
-    // Check rotated direction so Overlay trajectories always flow cleanly left -> right (+x)
-    const rx0 = f.tx[0] * ca - f.ty[0] * sa;
-    const rxLast = f.tx[m - 1] * ca - f.ty[m - 1] * sa;
-    const flipX = rxLast < rx0 ? -1 : 1;
 
     let maxW = 1;
     for (let k = 0; k < m; k++) if (f.tw[k] > maxW) maxW = f.tw[k];
@@ -1124,9 +1123,9 @@ export class DelugeEngine {
     const needPoly = wSurf + wDepth > 0.005;
     const needTraj = wTraj > 0.005;
 
-    // Project all visible floods to screen space
-    for (const p of this.floods) {
-      if (p.alpha < 0.003) continue;
+    // Shared projection helper so a flood's polygon and curved trajectory ALWAYS share the
+    // exact same screen-space position, scale, and orientation in every view and layer mode.
+    const projectFlood = (p: Prepared, doPoly: boolean, doTraj: boolean): void => {
       const g = this.swapActive
         ? this.blendGeo(this.scratchGeo, this.prevSnap.geos[p.pgrp], this.geos[p.grp], swapE)
         : this.geos[p.grp];
@@ -1141,6 +1140,13 @@ export class DelugeEngine {
       const sR = wsR * realRadClamp + wsE * (dm.peqRad * invR) + wsD * (dm.pdurRad * p.durFactor * invR);
       const sT = wsR * realTimeClamp + wsE * (dm.peqTime * invR) + wsD * (dm.pdurTime * p.durFactor * invR);
 
+      // Unified Overlay transform: centered at (g.cx, g.cy) in Surface/Depth, smoothly
+      // shifting so upstream head (ptx[0], pty[0]) anchors at flowX0 in Trajectory mode.
+      const flowX0 = g.cx - g.vw * 0.34;
+      const sOEff = lerp(sO, sO * 0.72, wTraj);
+      const oxBase = lerp(g.cx, flowX0 - p.ptx[0] * sOEff, wTraj);
+      const oyBase = lerp(g.cy, g.cy + p.pty[0] * sOEff, wTraj);
+
       // View centroids in world space
       const fcx = g.fx0 + p.fieldX * (g.fx1 - g.fx0);
       const fcy = g.fy0 - p.fieldY * (g.fy0 - g.fy1);
@@ -1152,15 +1158,10 @@ export class DelugeEngine {
       const tcx = g.t0x + p.tf * (g.t1x - g.t0x);
       const tcy = g.ty0 - p.magNorm * g.tH;
 
-      const mcx = g.cx + p.mx[0] * g.mk;
-      const mcy = g.cy - p.my[0] * g.mk;
-
       const cr = p.cr;
       const sr = p.sr;
-      const isHovered = p === this.hovered;
 
-      // Project polygon footprint contour
-      if (needPoly || isHovered) {
+      if (doPoly) {
         let minX = Infinity;
         let maxX = -Infinity;
         let minY = Infinity;
@@ -1174,13 +1175,13 @@ export class DelugeEngine {
           const ryR = px * cr - py * sr;
 
           const wx =
-            wO * (g.cx + px * sO) +
+            wO * (oxBase + px * sOEff) +
             wF * (fcx + px * sF) +
             wR * (rcx + rxR * sR) +
             wT * (tcx + px * sT) +
             wM * (g.cx + p.mx[i] * g.mk);
           const wy =
-            wO * (g.cy - py * sO) +
+            wO * (oyBase - py * sOEff) +
             wF * (fcy - py * sF) +
             wR * (rcy - ryR * sR) +
             wT * (tcy - py * sT) +
@@ -1197,8 +1198,8 @@ export class DelugeEngine {
           if (sy < minY) minY = sy;
           if (sy > maxY) maxY = sy;
         }
-        p.scx = wM > 0.99 ? sumX / p.n : (wO * g.cx + wF * fcx + wR * rcx + wT * tcx + wM * mcx) * z + tx;
-        p.scy = wM > 0.99 ? sumY / p.n : (wO * g.cy + wF * fcy + wR * rcy + wT * tcy + wM * mcy) * z + ty;
+        p.scx = sumX / p.n;
+        p.scy = sumY / p.n;
         p.bMinX = minX;
         p.bMaxX = maxX;
         p.bMinY = minY;
@@ -1206,11 +1207,7 @@ export class DelugeEngine {
         p.bArea = Math.max(1, (maxX - minX) * (maxY - minY));
       }
 
-      // Project curved medial-axis trajectory spine
-      if (needTraj || isHovered) {
-        // Fit Overlay trajectories cleanly inside the panel so long downstream arcs stay clear of the right HUD
-        const flowX0 = g.cx - g.vw * 0.34;
-        const sOTraj = sO * 0.72;
+      if (doTraj) {
         let tMinX = Infinity;
         let tMaxX = -Infinity;
         let tMinY = Infinity;
@@ -1218,22 +1215,20 @@ export class DelugeEngine {
         for (let k = 0; k < p.m; k++) {
           const txLocal = p.ptx[k];
           const tyLocal = p.pty[k];
-          const oxT = flowX0 + p.atx[k] * sOTraj;
-          const oyT = g.cy - p.aty[k] * sOTraj;
           const rxR = txLocal * sr + tyLocal * cr;
           const ryR = txLocal * cr - tyLocal * sr;
 
           const wx =
-            wO * oxT +
-            wF * (fcx + txLocal * sF * 1.15) +
-            wR * (rcx + rxR * sR * 1.15) +
-            wT * (tcx + txLocal * sT * 1.15) +
+            wO * (oxBase + txLocal * sOEff) +
+            wF * (fcx + txLocal * sF) +
+            wR * (rcx + rxR * sR) +
+            wT * (tcx + txLocal * sT) +
             wM * (g.cx + p.mtx[k] * g.mk);
           const wy =
-            wO * oyT +
-            wF * (fcy - tyLocal * sF * 1.15) +
-            wR * (rcy - ryR * sR * 1.15) +
-            wT * (tcy - tyLocal * sT * 1.15) +
+            wO * (oyBase - tyLocal * sOEff) +
+            wF * (fcy - tyLocal * sF) +
+            wR * (rcy - ryR * sR) +
+            wT * (tcy - tyLocal * sT) +
             wM * (g.cy - p.mty[k] * g.mk);
 
           const sx = wx * z + tx;
@@ -1249,14 +1244,26 @@ export class DelugeEngine {
         p.tbMaxX = tMaxX;
         p.tbMinY = tMinY;
         p.tbMaxY = tMaxY;
-        if (!needPoly) {
+        if (!doPoly) {
           p.scx = p.stx[Math.floor(p.m / 2)];
           p.scy = p.sty[Math.floor(p.m / 2)];
         }
       }
+    };
+
+    // Project all visible floods for the active layer(s)
+    for (const p of this.floods) {
+      if (p.alpha < 0.003) continue;
+      projectFlood(p, needPoly, needTraj);
     }
 
     this.updateHover();
+
+    // Always project BOTH footprint and trajectory for the currently hovered flood so hover
+    // overlays never read stale/unprojected coordinates from a previous frame or view.
+    if (this.hovered && this.hovered.alpha > 0.003) {
+      projectFlood(this.hovered, !needPoly, !needTraj);
+    }
 
     const widthScale = clamp01(Math.min(W, H) / 640) * 0.4 + 0.6;
     const dimMul = 1 - this.hoverDim * 0.85;
