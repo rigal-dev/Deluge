@@ -33,7 +33,6 @@ const REGION_LABELS = ['NORTH AMERICA', 'SOUTH AMERICA', 'EUROPE', 'AFRICA', 'AS
 const TYPE_LABELS = FLOOD_TYPES.map((t) => FLOOD_TYPE_META[t].short.toUpperCase());
 
 const OVERLAY_AREA_RINGS_KM2 = [10_000, 100_000, 500_000, 2_000_000] as const;
-const FLOW_DIST_TICKS_KM = [250, 500, 1000, 1500] as const;
 const FIELD_DUR_TICKS = [1, 3, 7, 14, 30, 90, 250] as const;
 const FIELD_AREA_TICKS = [1_000, 10_000, 100_000, 1_000_000] as const;
 const MAG_MIN = 2.6;
@@ -303,6 +302,8 @@ interface Dim {
 interface Geo {
   cx: number;
   cy: number;
+  /** True vertical center for Flow & Drop (full viewport center when unified, panel center when split). */
+  stageCy: number;
   vw: number;
   vh: number;
   mk: number;
@@ -416,6 +417,7 @@ export class DelugeEngine {
     return {
       cx: 0,
       cy: 0,
+      stageCy: 0,
       vw: 1,
       vh: 1,
       mk: 1,
@@ -1144,20 +1146,22 @@ export class DelugeEngine {
     const padX = Math.max(26, Math.min(54, vw * 0.095));
     const padY = Math.max(28, Math.min(48, vh * 0.115));
 
-    // Flow (horizontal Start -> End) and Drop (vertical Start -> End) spans
-    const flowSpan = Math.min(vw * lerp(0.62, 0.65, s), vh * 0.88);
-    const dropSpan = Math.min(vh * lerp(0.62, 0.65, s), vw * 0.82);
+    // Flow (horizontal Start -> End) and Drop (vertical Start -> End) spans — generous presence with outer-edge HUD labels
+    const stageVh = lerp(this.H - 76, vh, s);
+    const stageM = Math.min(vw, stageVh);
+    const flowSpan = Math.min(vw * lerp(0.72, 0.74, s), stageVh * 1.05);
+    const dropSpan = Math.min(stageVh * lerp(0.74, 0.72, s), vw * 0.9);
 
-    d.kFlEdge = Math.min((flowSpan * 0.62) / this.straight90, (vh * 0.3) / this.reach90);
-    d.kFlCtr = (0.37 * m) / this.reach90;
-    d.peqFlEdge = 0.2 * m;
-    d.peqFlCtr = 0.27 * m;
+    d.kFlEdge = Math.min((flowSpan * 0.72) / this.straight90, (stageVh * 0.35) / this.reach90);
+    d.kFlCtr = (0.39 * stageM) / this.reach90;
+    d.peqFlEdge = 0.23 * stageM;
+    d.peqFlCtr = 0.28 * stageM;
     d.pfxFl = flowSpan;
 
-    d.kDrEdge = Math.min((dropSpan * 0.6) / this.straight90, (vw * 0.3) / this.reach90);
-    d.kDrCtr = (0.37 * m) / this.reach90;
-    d.peqDrEdge = 0.2 * m;
-    d.peqDrCtr = 0.27 * m;
+    d.kDrEdge = Math.min((dropSpan * 0.7) / this.straight90, (vw * 0.35) / this.reach90);
+    d.kDrCtr = (0.39 * stageM) / this.reach90;
+    d.peqDrEdge = 0.23 * stageM;
+    d.peqDrCtr = 0.28 * stageM;
     d.pfxDr = dropSpan;
 
     // Miniature polygon sizing for Field and Centre-anchored Radial / Timeline
@@ -1196,14 +1200,15 @@ export class DelugeEngine {
       const row = Math.floor(h / cols);
       g.cx = left + lerp(Vw / 2, ((col + 0.5) * Vw) / cols, s);
       g.cy = lerp(cyc, top + ((row + 0.5) * Vh) / rows, s) - s * 6;
+      g.stageCy = lerp(this.H * 0.5, g.cy, s);
       g.vw = vw;
       g.vh = vh;
       g.mk = d.mk;
 
       g.flowX0 = g.cx - flowSpan * 0.5;
       g.flowX1 = g.cx + flowSpan * 0.5;
-      g.dropY0 = g.cy + dropSpan * 0.48;
-      g.dropY1 = g.cy - dropSpan * 0.52;
+      g.dropY0 = g.stageCy + dropSpan * 0.48;
+      g.dropY1 = g.stageCy - dropSpan * 0.52;
 
       // Field plot bounds (Duration x Area)
       g.fx0 = g.cx - vw / 2 + padX + 12;
@@ -1223,6 +1228,7 @@ export class DelugeEngine {
   private blendGeo(out: Geo, a: Geo, b: Geo, e: number): Geo {
     out.cx = lerp(a.cx, b.cx, e);
     out.cy = lerp(a.cy, b.cy, e);
+    out.stageCy = lerp(a.stageCy, b.stageCy, e);
     out.vw = lerp(a.vw, b.vw, e);
     out.vh = lerp(a.vh, b.vh, e);
     out.mk = lerp(a.mk, b.mk, e);
@@ -1271,7 +1277,7 @@ export class DelugeEngine {
     ctx.fillStyle = BG;
     ctx.fillRect(0, 0, W, H);
 
-    // Guides & geographic backdrop (Flow/Drop guides draw after floods so labels & ticks stay crisp)
+    // Guides & geographic backdrop (Flow/Drop guides draw after floods so outer viewport labels & pins stay crisp)
     if (wM * ax > 0.01) this.drawLand(wM * ax, s);
     if (wF * ax > 0.01) this.drawFieldAxes(wF * ax, s);
     if (wR * ax > 0.01) this.drawRadialGuides(wR * ax, aw, wsFx, dm, s);
@@ -1327,7 +1333,7 @@ export class DelugeEngine {
 
       // View origins in world space
       const flOx = wSrc * g.flowX0 + wCtr * g.cx + wEnd * g.flowX1;
-      const drOy = wSrc * g.dropY0 + wCtr * g.cy + wEnd * g.dropY1;
+      const drOy = wSrc * g.dropY0 + wCtr * g.stageCy + wEnd * g.dropY1;
 
       const fcx = g.fx0 + p.fieldX * (g.fx1 - g.fx0);
       const fcy = g.fy0 - p.fieldY * (g.fy0 - g.fy1);
@@ -1365,7 +1371,7 @@ export class DelugeEngine {
         const v = ly - offY;
         const ryR = u * cr + v * sr;
         return (
-          (wFl * (g.cy - v * sFl) +
+          (wFl * (g.stageCy - v * sFl) +
             wDr * (drOy - u * sDr) +
             wF * (fcy - ly * sF) +
             wR * (rcy - ryR * sR) +
@@ -1461,11 +1467,11 @@ export class DelugeEngine {
     const widthScale = clamp01(Math.min(W, H) / 640) * 0.4 + 0.6;
     const dimMul = 1 - this.hoverDim * 0.85;
     const density = clamp01(Math.pow(180 / Math.max(this.lastCount, 1), 0.56));
-    const lineScale = Math.max(0.18, density) * this.intensity * 1.15;
+    const lineScale = Math.max(0.18, density) * this.intensity * 1.18;
     const spreadBoost = 1 + (1 - wBundle) * 0.55;
     const fixedFillFade = Math.max(0, 1 - 1.15 * wsFx);
     const fillBase =
-      (0.042 * wBundle + 0.085 * (1 - wBundle)) * Math.max(0.18, density) * this.intensity * fixedFillFade;
+      (0.017 * wBundle + 0.075 * (1 - wBundle)) * Math.max(0.18, density) * this.intensity * fixedFillFade;
 
     const clipSplit = s > 0.02 && !this.swapActive;
     const clipTo = (h: number): void => {
@@ -1499,7 +1505,7 @@ export class DelugeEngine {
       if (clipSplit) ctx.restore();
     }
 
-    // Draw Flow/Drop guides cleanly over the flood bundle so axis ticks and SOURCE / END labels always read crisply
+    // Draw Flow/Drop outer viewport labels & subtle axis pins
     ctx.globalCompositeOperation = 'source-over';
     if (wFl * ax > 0.01) this.drawFlowGuides(wFl * ax, aw, wsR, wsE, wsFx, dm, s);
     if (wDr * ax > 0.01) this.drawDropGuides(wDr * ax, aw, wsR, wsE, wsFx, dm, s);
@@ -1533,19 +1539,7 @@ export class DelugeEngine {
       };
 
       const traceEvolvedPoly = (scale: number): void => {
-        ctx.beginPath();
-        if (scale >= 0.999) {
-          ctx.moveTo(hp.sx[0], hp.sy[0]);
-          for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
-        } else {
-          const ax0 = hp.ssrcx;
-          const ay0 = hp.ssrcy;
-          ctx.moveTo(ax0 + (hp.sx[0] - ax0) * scale, ay0 + (hp.sy[0] - ay0) * scale);
-          for (let i = 1; i < hp.n; i++) {
-            ctx.lineTo(ax0 + (hp.sx[i] - ax0) * scale, ay0 + (hp.sy[i] - ay0) * scale);
-          }
-        }
-        ctx.closePath();
+        traceSmoothClosedPoly(ctx, hp.sx, hp.sy, hp.n, hp.ssrcx, hp.ssrcy, scale);
       };
 
       if (wTraj > 0.5) {
@@ -1595,19 +1589,7 @@ export class DelugeEngine {
         // Subtle inner bathymetric depth contour ring for medium/large footprints
         if (hp.bArea * drawScale * drawScale > 450) {
           ctx.save();
-          ctx.beginPath();
-          const sIn = 0.56;
-          const ax0 = hp.ssrcx;
-          const ay0 = hp.ssrcy;
-          const vx0 = ax0 + (hp.sx[0] - ax0) * drawScale;
-          const vy0 = ay0 + (hp.sy[0] - ay0) * drawScale;
-          ctx.moveTo(gradCx + (vx0 - gradCx) * sIn, gradCy + (vy0 - gradCy) * sIn);
-          for (let i = 1; i < hp.n; i++) {
-            const vxi = ax0 + (hp.sx[i] - ax0) * drawScale;
-            const vyi = ay0 + (hp.sy[i] - ay0) * drawScale;
-            ctx.lineTo(gradCx + (vxi - gradCx) * sIn, gradCy + (vyi - gradCy) * sIn);
-          }
-          ctx.closePath();
+          traceSmoothClosedPolyNested(ctx, hp.sx, hp.sy, hp.n, hp.ssrcx, hp.ssrcy, drawScale, gradCx, gradCy, 0.56);
           ctx.strokeStyle = rgbWithAlpha(coreCol, 0.16 + 0.16 * d);
           ctx.lineWidth = 0.65;
           ctx.stroke();
@@ -1708,31 +1690,20 @@ export class DelugeEngine {
         ctx.stroke();
       }
 
-      ctx.beginPath();
-      if (bloom >= 0.999) {
-        ctx.moveTo(p.sx[0], p.sy[0]);
-        for (let i = 1; i < p.n; i++) ctx.lineTo(p.sx[i], p.sy[i]);
-      } else {
-        const ax0 = p.ssrcx;
-        const ay0 = p.ssrcy;
-        ctx.moveTo(ax0 + (p.sx[0] - ax0) * bloom, ay0 + (p.sy[0] - ay0) * bloom);
-        for (let i = 1; i < p.n; i++) {
-          ctx.lineTo(ax0 + (p.sx[i] - ax0) * bloom, ay0 + (p.sy[i] - ay0) * bloom);
-        }
-      }
-      ctx.closePath();
+      traceSmoothClosedPoly(ctx, p.sx, p.sy, p.n, p.ssrcx, p.ssrcy, bloom);
 
-      const fAlpha = Math.min(0.32, fillBase * base);
+      const fAlpha = Math.min(0.28, fillBase * base);
       if (fAlpha > 0.004) {
         ctx.fillStyle = color;
         ctx.globalAlpha = fAlpha;
         ctx.fill();
       }
 
-      const sAlpha = Math.min(0.95, (0.28 + 0.52 * p.magNorm) * base * lineScale);
+      const mCurve = Math.pow(p.magNorm, 1.15);
+      const sAlpha = Math.min(0.92, (0.18 + 0.68 * mCurve) * base * lineScale * 1.08);
       ctx.globalAlpha = sAlpha;
       ctx.strokeStyle = color;
-      ctx.lineWidth = (0.65 + 1.05 * p.magNorm) * widthScale;
+      ctx.lineWidth = (0.55 + 1.05 * mCurve) * widthScale;
       ctx.stroke();
     }
   }
@@ -1932,17 +1903,7 @@ export class DelugeEngine {
         ctx.stroke();
       }
 
-      ctx.beginPath();
-      if (bloom >= 0.999) {
-        ctx.moveTo(p.sx[0], p.sy[0]);
-        for (let i = 1; i < p.n; i++) ctx.lineTo(p.sx[i], p.sy[i]);
-      } else {
-        ctx.moveTo(ax0 + (p.sx[0] - ax0) * bloom, ay0 + (p.sy[0] - ay0) * bloom);
-        for (let i = 1; i < p.n; i++) {
-          ctx.lineTo(ax0 + (p.sx[i] - ax0) * bloom, ay0 + (p.sy[i] - ay0) * bloom);
-        }
-      }
-      ctx.closePath();
+      traceSmoothClosedPoly(ctx, p.sx, p.sy, p.n, ax0, ay0, bloom);
       ctx.fillStyle = outerCol;
       ctx.globalAlpha = Math.min(0.78, depthAlphaBase * (0.45 + 0.55 * d) * base);
       ctx.fill();
@@ -1953,33 +1914,13 @@ export class DelugeEngine {
       ctx.stroke();
 
       if (p.bArea * bloom * bloom > 110) {
-        const s2 = 0.68;
-        ctx.beginPath();
-        const vx0 = ax0 + (p.sx[0] - ax0) * bloom;
-        const vy0 = ay0 + (p.sy[0] - ay0) * bloom;
-        ctx.moveTo(cxB + (vx0 - cxB) * s2, cyB + (vy0 - cyB) * s2);
-        for (let i = 1; i < p.n; i++) {
-          const vxi = ax0 + (p.sx[i] - ax0) * bloom;
-          const vyi = ay0 + (p.sy[i] - ay0) * bloom;
-          ctx.lineTo(cxB + (vxi - cxB) * s2, cyB + (vyi - cyB) * s2);
-        }
-        ctx.closePath();
+        traceSmoothClosedPolyNested(ctx, p.sx, p.sy, p.n, ax0, ay0, bloom, cxB, cyB, 0.68);
         ctx.fillStyle = midCol;
         ctx.globalAlpha = Math.min(0.75, depthAlphaBase * (0.4 + 0.6 * d) * base);
         ctx.fill();
       }
 
-      const s3 = 0.36;
-      ctx.beginPath();
-      const vx0 = ax0 + (p.sx[0] - ax0) * bloom;
-      const vy0 = ay0 + (p.sy[0] - ay0) * bloom;
-      ctx.moveTo(cxB + (vx0 - cxB) * s3, cyB + (vy0 - cyB) * s3);
-      for (let i = 1; i < p.n; i++) {
-        const vxi = ax0 + (p.sx[i] - ax0) * bloom;
-        const vyi = ay0 + (p.sy[i] - ay0) * bloom;
-        ctx.lineTo(cxB + (vxi - cxB) * s3, cyB + (vyi - cyB) * s3);
-      }
-      ctx.closePath();
+      traceSmoothClosedPolyNested(ctx, p.sx, p.sy, p.n, ax0, ay0, bloom, cxB, cyB, 0.36);
       ctx.fillStyle = coreCol;
       ctx.globalAlpha = Math.min(0.92, depthAlphaBase * (0.38 + 0.78 * d) * base);
       ctx.fill();
@@ -1999,6 +1940,7 @@ export class DelugeEngine {
     kCtr: number,
     peqCtr: number,
     vertical: boolean,
+    s: number,
   ): void {
     const { ctx } = this;
     const { z } = this.cam;
@@ -2006,7 +1948,7 @@ export class DelugeEngine {
 
     ctx.setLineDash([2, 8]);
     ctx.strokeStyle = '#94A3B8';
-    ctx.globalAlpha = ar * 0.22;
+    ctx.globalAlpha = ar * 0.2;
     ctx.beginPath();
     ctx.moveTo(ox - span * (vertical ? 0.72 : 1), oy);
     ctx.lineTo(ox + span * (vertical ? 0.72 : 1), oy);
@@ -2022,12 +1964,12 @@ export class DelugeEngine {
         const rKm = Math.sqrt(areaKm2 / Math.PI);
         const r = rKm * kCtr * z;
         if (r < 14 || r > Math.max(g.vw, g.vh) * 0.72 * z) continue;
-        ctx.globalAlpha = ar * wsR * 0.34;
+        ctx.globalAlpha = ar * wsR * 0.3;
         ctx.strokeStyle = '#CBD5E1';
         ctx.beginPath();
         ctx.arc(ox, oy, r, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.globalAlpha = ar * wsR * 0.92;
+        ctx.globalAlpha = ar * wsR * 0.85;
         ctx.fillStyle = '#E2E8F0';
         const lbl = areaKm2 >= 1_000_000 ? `${areaKm2 / 1_000_000}M KM²` : `${areaKm2 / 1_000}K KM²`;
         ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
@@ -2040,12 +1982,12 @@ export class DelugeEngine {
     if (wsE > 0.02) {
       const r = peqCtr * z;
       ctx.setLineDash([3, 7]);
-      ctx.globalAlpha = ar * wsE * 0.34;
+      ctx.globalAlpha = ar * wsE * 0.3;
       ctx.strokeStyle = '#CBD5E1';
       ctx.beginPath();
       ctx.arc(ox, oy, r, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.globalAlpha = ar * wsE * 0.85;
+      ctx.globalAlpha = ar * wsE * 0.82;
       ctx.fillStyle = '#E2E8F0';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'bottom';
@@ -2056,28 +1998,30 @@ export class DelugeEngine {
     }
 
     ctx.setLineDash([]);
-    ctx.globalAlpha = ar * 0.75;
+    ctx.globalAlpha = ar * 0.78;
     ctx.fillStyle = '#E2E8F0';
     ctx.beginPath();
-    ctx.arc(ox, oy, 2.2, 0, Math.PI * 2);
+    ctx.arc(ox, oy, 2.4, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.globalAlpha = ar * 0.62;
-    ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
-    ctx.shadowBlur = 4;
+    // Outer-edge axis label (clear of the central flood bundle)
+    ctx.globalAlpha = ar * 0.72;
+    ctx.fillStyle = '#CBD5E1';
     if (vertical) {
+      const topY = lerp(20, g.cy - g.vh / 2 + 12, s);
       ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('↑  DOWNSTREAM AXIS', ox, oy - span - 6);
+      ctx.textBaseline = 'top';
+      ctx.fillText('↑', ox, topY);
+      ctx.fillText('downstream axis', ox, topY + 13);
     } else {
+      const edgeR = lerp(this.rect.x0 + this.rect.w - 18, g.cx + g.vw / 2 - 14, s);
       ctx.textAlign = 'right';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('DOWNSTREAM AXIS  →', ox + span, oy - 5);
+      ctx.textBaseline = 'middle';
+      ctx.fillText('downstream axis  →', edgeR, oy);
     }
-    ctx.shadowBlur = 0;
   }
 
-  /** Flow mode: horizontal Source -> Downstream/End Point evolution guides (or concentric rings when Centre). */
+  /** Flow mode: clean horizontal Source -> Downstream/End Point axis with HUD labels on outer viewport edges (matching Vortex). */
   private drawFlowGuides(
     alpha: number,
     aw: number[],
@@ -2100,96 +2044,71 @@ export class DelugeEngine {
       if (a < 0.005) continue;
       const g = this.geos[h];
       const ox = g.cx * z + tx;
-      const oy = g.cy * z + ty;
+      const oy = g.stageCy * z + ty;
 
       if (wCtr > 0.02) {
-        this.drawCenteredAreaRings(ox, oy, g, a * wCtr, wsR, wsE, dm.kFlCtr, dm.peqFlCtr, false);
+        this.drawCenteredAreaRings(ox, oy, g, a * wCtr, wsR, wsE, dm.kFlCtr, dm.peqFlCtr, false, s);
       }
 
       if (wEdge > 0.02) {
         const ae = a * wEdge;
         const x0 = g.flowX0 * z + tx;
         const x1 = g.flowX1 * z + tx;
-        const narrow = g.vw < 360;
 
-        // Horizontal evolution axis
+        // Subtle horizontal evolution axis line
         ctx.setLineDash([2, 8]);
         ctx.strokeStyle = '#94A3B8';
-        ctx.globalAlpha = ae * 0.28;
+        ctx.globalAlpha = ae * 0.22;
         ctx.beginPath();
         ctx.moveTo(x0, oy);
         ctx.lineTo(x1, oy);
         ctx.stroke();
 
-        const drawHaloText = (text: string, lx: number, ly: number, textAlpha: number): void => {
-          ctx.lineJoin = 'round';
-          ctx.lineWidth = 3.8;
-          ctx.strokeStyle = 'rgba(8, 9, 12, 0.92)';
-          ctx.globalAlpha = textAlpha;
-          ctx.strokeText(text, lx, ly);
-          ctx.fillStyle = '#E2E8F0';
-          ctx.fillText(text, lx, ly);
-          ctx.lineWidth = 1;
-        };
-
-        // Distance ticks along the axis in Real scale
-        if (wsR > 0.02 && !narrow) {
-          ctx.setLineDash([]);
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'top';
-          const fromEnd = wEnd > wSrc;
-          for (const distKm of FLOW_DIST_TICKS_KM) {
-            const dxPx = distKm * dm.kFlEdge * z;
-            if (dxPx < 36 || dxPx > x1 - x0 - 20) continue;
-            const txp = fromEnd ? x1 - dxPx : x0 + dxPx;
-            ctx.globalAlpha = ae * wsR * 0.48;
-            ctx.strokeStyle = '#CBD5E1';
-            ctx.beginPath();
-            ctx.moveTo(txp, oy - 4);
-            ctx.lineTo(txp, oy + 4);
-            ctx.stroke();
-            drawHaloText(`${distKm} KM`, txp, oy + 8, ae * wsR * 0.85);
-          }
-        }
-
-        // Pinned Source and/or End Point dots
+        // Pinned Source and/or End Point anchor dots
         const dotStart = Math.max(wSrc, wEnd * wsFx);
         const dotEnd = Math.max(wEnd, wSrc * wsFx);
         ctx.setLineDash([]);
-        ctx.fillStyle = '#FFFFFF';
+        ctx.fillStyle = '#E2E8F0';
         if (dotStart > 0.02) {
-          ctx.globalAlpha = a * dotStart * 0.92;
+          ctx.globalAlpha = a * dotStart * 0.88;
           ctx.beginPath();
           ctx.arc(x0, oy, 3, 0, Math.PI * 2);
           ctx.fill();
         }
         if (dotEnd > 0.02) {
-          ctx.globalAlpha = a * dotEnd * 0.92;
+          ctx.globalAlpha = a * dotEnd * 0.88;
           ctx.beginPath();
           ctx.arc(x1, oy, 3, 0, Math.PI * 2);
           ctx.fill();
         }
 
-        // Labels positioned cleanly clear of the bright endpoint glow
-        if (narrow) {
-          ctx.textBaseline = 'top';
-          ctx.textAlign = 'left';
-          drawHaloText('SOURCE', x0, oy + 12, ae * 0.88);
-          ctx.textAlign = 'right';
-          drawHaloText(wsFx > 0.5 || wEnd > 0.5 ? 'END' : 'FLOW →', x1, oy + 12, ae * 0.88);
-        } else {
-          ctx.textBaseline = 'middle';
-          ctx.textAlign = 'right';
-          drawHaloText('SOURCE', x0 - 18, oy, ae * 0.88);
-          ctx.textAlign = 'left';
-          drawHaloText(wsFx > 0.5 || wEnd > 0.5 ? 'END POINT' : 'DOWNSTREAM  →', x1 + 18, oy, ae * 0.88);
-        }
+        // HUD labels anchored to the outside left & right edges of the viewport/panel (like Vortex Flow)
+        const edgeL = lerp(this.rect.x0, g.cx - g.vw / 2 + 14, s);
+        const edgeR = lerp(this.rect.x0 + this.rect.w - 18, g.cx + g.vw / 2 - 14, s);
+        const narrow = g.vw < 240;
+        const rightLabel = wsFx > 0.5 || wEnd > 0.5 ? 'end point' : 'downstream  →';
+
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(8, 9, 12, 0.85)';
+        ctx.fillStyle = '#E2E8F0';
+        ctx.globalAlpha = ae * 0.74;
+        ctx.textBaseline = 'middle';
+
+        ctx.textAlign = 'left';
+        ctx.strokeText('SOURCE', edgeL, oy);
+        ctx.fillText('SOURCE', edgeL, oy);
+
+        ctx.textAlign = 'right';
+        ctx.strokeText(rightLabel, edgeR, oy + (narrow ? 14 : 0));
+        ctx.fillText(rightLabel, edgeR, oy + (narrow ? 14 : 0));
+        ctx.lineWidth = 1;
       }
     }
     ctx.restore();
   }
 
-  /** Drop mode: vertical Source (bottom) -> End Point (top) evolution guides (matching Vortex Drop). */
+  /** Drop mode: clean vertical Source (bottom) -> End Point (top) axis with HUD labels on outer viewport edges (matching Vortex & Ember). */
   private drawDropGuides(
     alpha: number,
     aw: number[],
@@ -2212,81 +2131,66 @@ export class DelugeEngine {
       if (a < 0.005) continue;
       const g = this.geos[h];
       const ox = g.cx * z + tx;
-      const oy = g.cy * z + ty;
+      const oy = g.stageCy * z + ty;
 
       if (wCtr > 0.02) {
-        this.drawCenteredAreaRings(ox, oy, g, a * wCtr, wsR, wsE, dm.kDrCtr, dm.peqDrCtr, true);
+        this.drawCenteredAreaRings(ox, oy, g, a * wCtr, wsR, wsE, dm.kDrCtr, dm.peqDrCtr, true, s);
       }
 
       if (wEdge > 0.02) {
         const ae = a * wEdge;
         const y0 = g.dropY0 * z + ty; // bottom (Source)
         const y1 = g.dropY1 * z + ty; // top (End Point)
-        const compact = g.vh < 320;
 
-        // Vertical evolution spine
+        // Subtle vertical evolution spine
         ctx.setLineDash([2, 8]);
         ctx.strokeStyle = '#94A3B8';
-        ctx.globalAlpha = ae * 0.28;
+        ctx.globalAlpha = ae * 0.22;
         ctx.beginPath();
         ctx.moveTo(ox, y0);
         ctx.lineTo(ox, y1);
         ctx.stroke();
 
-        const drawHaloText = (text: string, lx: number, ly: number, textAlpha: number): void => {
-          ctx.lineJoin = 'round';
-          ctx.lineWidth = 3.8;
-          ctx.strokeStyle = 'rgba(8, 9, 12, 0.92)';
-          ctx.globalAlpha = textAlpha;
-          ctx.strokeText(text, lx, ly);
-          ctx.fillStyle = '#E2E8F0';
-          ctx.fillText(text, lx, ly);
-          ctx.lineWidth = 1;
-        };
-
-        // Distance ticks along vertical spine in Real scale
-        if (wsR > 0.02 && !compact) {
-          ctx.setLineDash([]);
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          const fromEnd = wEnd > wSrc;
-          for (const distKm of FLOW_DIST_TICKS_KM) {
-            const dyPx = distKm * dm.kDrEdge * z;
-            if (dyPx < 30 || dyPx > y0 - y1 - 20) continue;
-            const typ = fromEnd ? y1 + dyPx : y0 - dyPx;
-            ctx.globalAlpha = ae * wsR * 0.48;
-            ctx.strokeStyle = '#CBD5E1';
-            ctx.beginPath();
-            ctx.moveTo(ox - 4, typ);
-            ctx.lineTo(ox + 4, typ);
-            ctx.stroke();
-            drawHaloText(`${distKm} KM`, ox + 9, typ, ae * wsR * 0.85);
-          }
-        }
-
-        // Pinned Source (bottom) and/or End Point (top) dots
+        // Pinned Source (bottom) and/or End Point (top) anchor dots
         const dotStart = Math.max(wSrc, wEnd * wsFx);
         const dotEnd = Math.max(wEnd, wSrc * wsFx);
         ctx.setLineDash([]);
-        ctx.fillStyle = '#FFFFFF';
+        ctx.fillStyle = '#E2E8F0';
         if (dotStart > 0.02) {
-          ctx.globalAlpha = a * dotStart * 0.92;
+          ctx.globalAlpha = a * dotStart * 0.88;
           ctx.beginPath();
           ctx.arc(ox, y0, 3, 0, Math.PI * 2);
           ctx.fill();
         }
         if (dotEnd > 0.02) {
-          ctx.globalAlpha = a * dotEnd * 0.92;
+          ctx.globalAlpha = a * dotEnd * 0.88;
           ctx.beginPath();
           ctx.arc(ox, y1, 3, 0, Math.PI * 2);
           ctx.fill();
         }
 
+        // HUD labels anchored to the outside top & bottom edges of the viewport/panel (like Vortex Drop & Ember Direct)
+        const topY = lerp(20, g.cy - g.vh / 2 + 12, s);
+        const botY = lerp(this.H - 22, g.cy + g.vh / 2 - 20, s);
+        const topLabel = wsFx > 0.5 || wEnd > 0.5 ? 'end point' : 'downstream';
+
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(8, 9, 12, 0.85)';
+        ctx.fillStyle = '#E2E8F0';
+        ctx.globalAlpha = ae * 0.74;
         ctx.textAlign = 'center';
+
         ctx.textBaseline = 'top';
-        drawHaloText('SOURCE', ox, y0 + 18, ae * 0.88);
+        ctx.strokeText('↑', ox, topY);
+        ctx.fillText('↑', ox, topY);
+        ctx.strokeText(topLabel, ox, topY + 13);
+        ctx.fillText(topLabel, ox, topY + 13);
+
         ctx.textBaseline = 'bottom';
-        drawHaloText(wsFx > 0.5 || wEnd > 0.5 ? '↑  END POINT' : '↑  DOWNSTREAM', ox, y1 - 18, ae * 0.88);
+        ctx.strokeText('SOURCE', ox, botY);
+        ctx.fillText('SOURCE', ox, botY);
+        ctx.lineWidth = 1;
       }
     }
     ctx.restore();
@@ -2743,6 +2647,76 @@ export class DelugeEngine {
 
 function rgbWithAlpha(rgb: string, alpha: number): string {
   return `rgba${rgb.slice(3, -1)},${alpha.toFixed(3)})`;
+}
+
+function traceSmoothClosedPoly(
+  ctx: CanvasRenderingContext2D,
+  xs: Float32Array,
+  ys: Float32Array,
+  n: number,
+  ax0: number,
+  ay0: number,
+  bloom: number,
+): void {
+  ctx.beginPath();
+  if (bloom >= 0.999) {
+    ctx.moveTo((xs[n - 1] + xs[0]) * 0.5, (ys[n - 1] + ys[0]) * 0.5);
+    for (let i = 0; i < n; i++) {
+      const next = i + 1 === n ? 0 : i + 1;
+      ctx.quadraticCurveTo(xs[i], ys[i], (xs[i] + xs[next]) * 0.5, (ys[i] + ys[next]) * 0.5);
+    }
+  } else {
+    const xLast = ax0 + (xs[n - 1] - ax0) * bloom;
+    const yLast = ay0 + (ys[n - 1] - ay0) * bloom;
+    const x0 = ax0 + (xs[0] - ax0) * bloom;
+    const y0 = ay0 + (ys[0] - ay0) * bloom;
+    ctx.moveTo((xLast + x0) * 0.5, (yLast + y0) * 0.5);
+    let cx = x0;
+    let cy = y0;
+    for (let i = 0; i < n; i++) {
+      const next = i + 1 === n ? 0 : i + 1;
+      const nx = next === 0 ? x0 : ax0 + (xs[next] - ax0) * bloom;
+      const ny = next === 0 ? y0 : ay0 + (ys[next] - ay0) * bloom;
+      ctx.quadraticCurveTo(cx, cy, (cx + nx) * 0.5, (cy + ny) * 0.5);
+      cx = nx;
+      cy = ny;
+    }
+  }
+  ctx.closePath();
+}
+
+function traceSmoothClosedPolyNested(
+  ctx: CanvasRenderingContext2D,
+  xs: Float32Array,
+  ys: Float32Array,
+  n: number,
+  ax0: number,
+  ay0: number,
+  bloom: number,
+  cxB: number,
+  cyB: number,
+  inset: number,
+): void {
+  ctx.beginPath();
+  const s = bloom * inset;
+  const ox = cxB + (ax0 - cxB) * inset - ax0 * s;
+  const oy = cyB + (ay0 - cyB) * inset - ay0 * s;
+  const xLast = ox + xs[n - 1] * s;
+  const yLast = oy + ys[n - 1] * s;
+  const x0 = ox + xs[0] * s;
+  const y0 = oy + ys[0] * s;
+  ctx.moveTo((xLast + x0) * 0.5, (yLast + y0) * 0.5);
+  let cx = x0;
+  let cy = y0;
+  for (let i = 0; i < n; i++) {
+    const next = i + 1 === n ? 0 : i + 1;
+    const nx = next === 0 ? x0 : ox + xs[next] * s;
+    const ny = next === 0 ? y0 : oy + ys[next] * s;
+    ctx.quadraticCurveTo(cx, cy, (cx + nx) * 0.5, (cy + ny) * 0.5);
+    cx = nx;
+    cy = ny;
+  }
+  ctx.closePath();
 }
 
 function traceSmoothCurve(ctx: CanvasRenderingContext2D, xs: Float32Array, ys: Float32Array, m: number): void {
