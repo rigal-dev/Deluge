@@ -7,6 +7,7 @@ import {
   isFlood,
   SEVERITIES,
   SEVERITY_META,
+  type AnchorMode,
   type ColorMode,
   type FilterState,
   type Flood,
@@ -77,17 +78,22 @@ const PANE_OPTIONS: ReadonlyArray<{ value: PaneMode; label: string; icon: ReactN
 interface SegmentedProps<T extends string> {
   label: string;
   value: T;
-  options: ReadonlyArray<{ value: T; label: string }>;
+  options: ReadonlyArray<{ value: T; label: string; title?: string }>;
   onChange: (v: T) => void;
+  columns?: 3;
 }
 
-function Segmented<T extends string>({ label, value, options, onChange }: SegmentedProps<T>) {
-  const compact = options.length > 4;
+function Segmented<T extends string>({ label, value, options, onChange, columns }: SegmentedProps<T>) {
+  const compact = options.length > 4 && !columns;
   return (
     <div
       role="group"
       aria-label={label}
-      className="flex h-9 gap-0.5 rounded-lg bg-white/[0.04] p-0.5 ring-1 ring-white/10"
+      className={
+        columns === 3
+          ? 'grid grid-cols-3 gap-0.5 rounded-lg bg-white/[0.04] p-0.5 ring-1 ring-white/10'
+          : 'flex h-8 gap-0.5 rounded-lg bg-white/[0.04] p-0.5 ring-1 ring-white/10'
+      }
     >
       {options.map((o) => {
         const active = o.value === value;
@@ -96,10 +102,12 @@ function Segmented<T extends string>({ label, value, options, onChange }: Segmen
             key={o.value}
             id={`btn-${label.toLowerCase().replace(/\s+/g, '-')}-${o.value}`}
             type="button"
-            title={o.label}
+            title={o.title ?? o.label}
             aria-pressed={active}
             onClick={() => onChange(o.value)}
-            className={`flex-1 whitespace-nowrap rounded-md font-medium transition-all duration-200 ${
+            className={`${
+              columns === 3 ? 'h-7' : 'flex-1'
+            } whitespace-nowrap rounded-md font-medium transition-all duration-200 ${
               compact ? 'px-1 text-[10.5px] tracking-normal' : 'px-2 text-[11px] tracking-wide'
             } ${
               active
@@ -117,7 +125,7 @@ function Segmented<T extends string>({ label, value, options, onChange }: Segmen
 
 function Section({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
   return (
-    <section className="space-y-2">
+    <section className="space-y-1.5">
       <div className="flex items-center justify-between">
         <h2 className="font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500">{title}</h2>
         {action}
@@ -134,12 +142,13 @@ const SPEED_OPTIONS = [
 ] as const;
 
 const VIEW_OPTIONS = [
-  { value: 'overlay', label: 'Overlay' },
-  { value: 'field', label: 'Field' },
-  { value: 'radial', label: 'Radial' },
-  { value: 'timeline', label: 'Timeline' },
-  { value: 'map', label: 'Map' },
-] as const satisfies ReadonlyArray<{ value: ViewMode; label: string }>;
+  { value: 'flow', label: 'Flow', title: 'Horizontal Source → End flood evolution' },
+  { value: 'drop', label: 'Drop', title: 'Vertical Source (bottom) → End (top) comparison' },
+  { value: 'field', label: 'Field', title: 'Duration × Affected Area log–log regime field' },
+  { value: 'radial', label: 'Radial', title: 'Chronological 1985–2019 compass radiating from Source' },
+  { value: 'timeline', label: 'Timeline', title: 'Chronological baseline with floods rising from Source' },
+  { value: 'map', label: 'Map', title: 'True geographic floodplains on world map' },
+] as const satisfies ReadonlyArray<{ value: ViewMode; label: string; title: string }>;
 
 const RENDER_OPTIONS = [
   { value: 'surface', label: 'Surface' },
@@ -147,11 +156,17 @@ const RENDER_OPTIONS = [
   { value: 'depth', label: 'Depth' },
 ] as const satisfies ReadonlyArray<{ value: RenderMode; label: string }>;
 
+const ANCHOR_OPTIONS = [
+  { value: 'source', label: 'Source', title: 'Pin every flood at its upstream source' },
+  { value: 'center', label: 'Centre', title: 'Pin every flood at its geometric centroid' },
+  { value: 'end', label: 'End', title: 'Pin every flood at its downstream end point' },
+] as const satisfies ReadonlyArray<{ value: AnchorMode; label: string; title: string }>;
+
 const SCALE_OPTIONS = [
-  { value: 'real', label: 'Real area' },
-  { value: 'equal', label: 'Equal size' },
-  { value: 'duration', label: 'By duration' },
-] as const satisfies ReadonlyArray<{ value: ScaleMode; label: string }>;
+  { value: 'real', label: 'Real area', title: 'True physical scale in km' },
+  { value: 'equal', label: 'Equal size', title: 'Normalize footprint area to compare pure shape' },
+  { value: 'fixed', label: 'Fixed ends', title: 'Normalize Source → End reach to identical span' },
+] as const satisfies ReadonlyArray<{ value: ScaleMode; label: string; title: string }>;
 
 const LAYOUT_OPTIONS = [
   { value: 'unified', label: 'Unified' },
@@ -216,11 +231,13 @@ export default function App() {
 
   const [data, setData] = useState<Flood[]>([]);
   const [status, setStatus] = useState<DataStatus>('loading');
-  const [mode, setMode] = useState<ViewMode>('overlay');
+  const [mode, setMode] = useState<ViewMode>('flow');
   const [render, setRender] = useState<RenderMode>('surface');
+  const [anchor, setAnchor] = useState<AnchorMode>('source');
   const [layout, setLayout] = useState<LayoutMode>('unified');
   const [splitBy, setSplitBy] = useState<SplitKey>('type');
   const [scale, setScale] = useState<ScaleMode>('real');
+  const [progress, setProgress] = useState(1);
   const [colorBy, setColorBy] = useState<ColorMode>('magnitude');
   const [region, setRegion] = useState<RegionFilter>('all');
   const [types, setTypes] = useState<readonly FloodType[]>(FLOOD_TYPES);
@@ -316,7 +333,7 @@ export default function App() {
   // Push data before view so filters and groups apply immediately
   useEffect(() => {
     engineRef.current?.setData(data);
-    engineRef.current?.setView({ mode, render, layout, splitBy, scale, colorBy, filters });
+    engineRef.current?.setView({ mode, render, anchor, layout, splitBy, scale, colorBy, progress, filters });
     if (data.length > 0 && !autoPlayedRef.current) {
       autoPlayedRef.current = true;
       const sp = SPEED_OPTIONS[speedIdx];
@@ -327,8 +344,8 @@ export default function App() {
   }, [data]);
 
   useEffect(() => {
-    engineRef.current?.setView({ mode, render, layout, splitBy, scale, colorBy, filters });
-  }, [mode, render, layout, splitBy, scale, colorBy, filters]);
+    engineRef.current?.setView({ mode, render, anchor, layout, splitBy, scale, colorBy, progress, filters });
+  }, [mode, render, anchor, layout, splitBy, scale, colorBy, progress, filters]);
 
   useEffect(() => {
     engineRef.current?.setIntensity(intensity);
@@ -365,7 +382,10 @@ export default function App() {
     const w = tip.offsetWidth || 264;
     const h = Math.max(tip.offsetHeight, 290);
     const pad = 12;
-    const x = Math.max(pad, Math.min(clientX + 18, window.innerWidth - w - pad));
+    const stageRight = window.innerWidth >= WIDE_BREAKPOINT && menuOpenRef.current ? window.innerWidth - PANEL_W : window.innerWidth;
+    const fitsRight = clientX + 18 + w + pad <= stageRight;
+    const rawX = fitsRight ? clientX + 18 : clientX - w - 16;
+    const x = Math.max(pad, Math.min(rawX, stageRight - w - pad));
     const fitsBelow = clientY + 18 + h + pad <= window.innerHeight;
     const rawY = fitsBelow ? clientY + 18 : clientY - h - 14;
     const y = Math.max(pad, Math.min(rawY, window.innerHeight - h - pad));
@@ -380,6 +400,10 @@ export default function App() {
 
   const onPointerMove = useCallback(
     (e: React.PointerEvent) => {
+      if (window.innerWidth >= WIDE_BREAKPOINT && menuOpenRef.current && e.clientX >= window.innerWidth - PANEL_W) {
+        engineRef.current?.setPointer(null);
+        return;
+      }
       const r = stageRef.current?.getBoundingClientRect();
       engineRef.current?.setPointer(e.clientX - (r?.left ?? 0), e.clientY - (r?.top ?? 0));
       lastPointerRef.current = { x: e.clientX, y: e.clientY };
@@ -407,20 +431,21 @@ export default function App() {
   const onYearMin = (v: number) => setYearMin(Math.min(v, yearMax));
   const onYearMax = (v: number) => setYearMax(Math.max(v, yearMin));
 
+  const anchorLabel = anchor === 'source' ? 'source' : anchor === 'end' ? 'downstream end' : 'centroid';
   const shapeDescription =
-    render === 'trajectory'
-      ? mode === 'overlay'
-        ? 'Curved medial flow paths from shared headwaters; width tracks floodplain breadth.'
-        : 'Curved medial flow trajectories oriented upstream → downstream across each basin.'
-      : render === 'depth'
-        ? 'Bathymetric shading from dark shallows to bright deep cores (est. from severity & duration).'
-        : mode === 'map'
-          ? 'True geographic floodplains over Natural Earth land outlines.'
-          : scale === 'real'
-            ? 'True footprint area in km², aligned along each flood’s principal axis.'
+    mode === 'map'
+      ? 'True geographic floodplains over Natural Earth land outlines.'
+      : render === 'trajectory'
+        ? `Curved medial flow paths pinned at ${anchorLabel}; width tracks floodplain breadth.`
+        : render === 'depth'
+          ? `Bathymetric depth cores pinned at ${anchorLabel} (dark shallow → bright deep).`
+          : scale === 'fixed'
+            ? 'Every flood normalized to identical Source → End reach to compare lateral spread.'
             : scale === 'equal'
-              ? 'Every footprint rescaled to identical area to compare pure basin morphology.'
-              : 'Every footprint scaled by √duration so prolonged floods expand beyond flash events.';
+              ? `Equal footprint area pinned at ${anchorLabel} to compare pure basin morphology.`
+              : anchor === 'center'
+                ? 'True footprint area in km², centred on each flood’s geometric centroid.'
+                : `True scale in km evolving from ${anchor === 'source' ? 'upstream source → downstream end' : 'upstream tributaries into shared end point'}.`;
 
   return (
     <main
@@ -621,21 +646,45 @@ export default function App() {
       {/* Docked right HUD controls panel */}
       <aside
         id="hud-panel"
-        className={`overflow-y-auto overscroll-contain border-t border-white/10 bg-[#0B0D12] p-4 min-[900px]:absolute min-[900px]:right-0 min-[900px]:top-0 min-[900px]:block min-[900px]:h-full min-[900px]:w-[340px] min-[900px]:flex-none min-[900px]:border-l min-[900px]:border-t-0 min-[900px]:bg-[#0B0D12]/90 min-[900px]:p-5 min-[900px]:shadow-[-20px_0_60px_rgba(0,0,0,0.5)] min-[900px]:backdrop-blur-xl min-[900px]:transition-transform min-[900px]:duration-300 ${
+        className={`z-20 overflow-y-auto overscroll-contain border-t border-white/10 bg-[#0B0D12] p-4 min-[900px]:absolute min-[900px]:right-0 min-[900px]:top-0 min-[900px]:block min-[900px]:h-full min-[900px]:w-[340px] min-[900px]:flex-none min-[900px]:border-l min-[900px]:border-t-0 min-[900px]:bg-[#0B0D12]/90 min-[900px]:px-5 min-[900px]:py-4 min-[900px]:shadow-[-20px_0_60px_rgba(0,0,0,0.5)] min-[900px]:backdrop-blur-xl min-[900px]:transition-transform min-[900px]:duration-300 ${
           menuOpen ? '' : 'min-[900px]:pointer-events-none min-[900px]:translate-x-full'
         } ${
           pane === 'canvas' ? 'hidden' : pane === 'controls' ? 'min-h-0 flex-1 pt-12' : 'min-h-0 flex-1'
         }`}
-        onPointerMove={(e) => e.stopPropagation()}
+        onPointerMove={(e) => {
+          e.stopPropagation();
+          onPointerLeave();
+        }}
         onPointerDown={(e) => e.stopPropagation()}
         onPointerEnter={onPointerLeave}
       >
-        <div className="space-y-3.5">
+        <div className="space-y-3">
           <Section title="Shape">
-            <Segmented label="View" value={mode} options={VIEW_OPTIONS} onChange={setMode} />
+            <Segmented label="View" value={mode} options={VIEW_OPTIONS} onChange={setMode} columns={3} />
             <Segmented label="Layer" value={render} options={RENDER_OPTIONS} onChange={setRender} />
+            <div className={`transition-opacity ${mode === 'map' || mode === 'field' ? 'opacity-35' : ''}`}>
+              <Segmented label="Anchor" value={anchor} options={ANCHOR_OPTIONS} onChange={setAnchor} />
+            </div>
             <div className={`transition-opacity ${mode === 'map' ? 'opacity-35' : ''}`}>
               <Segmented label="Scale" value={scale} options={SCALE_OPTIONS} onChange={setScale} />
+            </div>
+            <div className="flex items-center gap-2 pt-0.5 font-mono text-[10px] text-slate-500">
+              <span>source</span>
+              <input
+                id="slider-evolution"
+                aria-label="Flood evolution from source"
+                title="Scrub flood evolution from source to full extent (double-click to reset)"
+                type="range"
+                className="vx-range min-w-0 flex-1"
+                min={0}
+                max={1}
+                step={0.01}
+                value={progress}
+                onChange={(e) => setProgress(+e.target.value)}
+                onDoubleClick={() => setProgress(1)}
+              />
+              <span>full</span>
+              <span className="w-9 text-right text-xs text-slate-300">{`${Math.round(progress * 100)}%`}</span>
             </div>
             <p className="text-[10px] leading-snug text-slate-500">{shapeDescription}</p>
           </Section>
@@ -914,7 +963,7 @@ export default function App() {
         id="hover-card"
         role="status"
         aria-live="polite"
-        className={`pointer-events-none fixed left-0 top-0 z-20 w-[264px] rounded-xl border border-white/20 bg-[#0B0D12]/88 p-4 shadow-[0_12px_40px_rgba(0,0,0,0.75)] backdrop-blur-xl transition-opacity duration-150 ${
+        className={`pointer-events-none fixed left-0 top-0 z-10 w-[264px] rounded-xl border border-white/20 bg-[#0B0D12]/88 p-4 shadow-[0_12px_40px_rgba(0,0,0,0.75)] backdrop-blur-xl transition-opacity duration-150 ${
           hovered ? 'opacity-100' : 'opacity-0'
         }`}
       >

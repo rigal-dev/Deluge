@@ -129,9 +129,11 @@ export interface Flood {
   tw: number[];
 }
 
-export type ViewMode = 'overlay' | 'field' | 'radial' | 'timeline' | 'map';
+export type ViewMode = 'flow' | 'drop' | 'field' | 'radial' | 'timeline' | 'map';
 export type RenderMode = 'surface' | 'trajectory' | 'depth';
-export type ScaleMode = 'real' | 'equal' | 'duration';
+export type AnchorMode = 'source' | 'center' | 'end';
+/** real: true km; equal: equal footprint area; fixed: equal source->end reach */
+export type ScaleMode = 'real' | 'equal' | 'fixed';
 export type LayoutMode = 'unified' | 'split';
 export type ColorMode = 'magnitude' | 'type';
 
@@ -169,10 +171,13 @@ export interface FilterState {
 export interface ViewState {
   mode: ViewMode;
   render: RenderMode;
+  anchor: AnchorMode;
   layout: LayoutMode;
   splitBy: SplitKey;
   scale: ScaleMode;
   colorBy: ColorMode;
+  /** Evolution scrub (0..1): expands each flood progressively from its source to full downstream extent. */
+  progress: number;
   filters: FilterState;
 }
 

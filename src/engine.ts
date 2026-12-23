@@ -3,6 +3,7 @@ import {
   FLOOD_TYPE_META,
   FLOOD_TYPES,
   REGION_GROUPS,
+  type AnchorMode,
   type ColorMode,
   type Flood,
   type FloodType,
@@ -19,9 +20,10 @@ const TRANSITION_MS = 800;
 const MAP_CENTER_LON = 20;
 const KM_PER_DEG = 111.19;
 const D2R = Math.PI / 180;
-const MODES: readonly ViewMode[] = ['overlay', 'field', 'radial', 'timeline', 'map'];
+const MODES: readonly ViewMode[] = ['flow', 'drop', 'field', 'radial', 'timeline', 'map'];
 const RENDERS: readonly RenderMode[] = ['surface', 'trajectory', 'depth'];
-const SCALES: readonly ScaleMode[] = ['real', 'equal', 'duration'];
+const ANCHORS: readonly AnchorMode[] = ['source', 'center', 'end'];
+const SCALES: readonly ScaleMode[] = ['real', 'equal', 'fixed'];
 const MIN_ZOOM = 0.4;
 const MAX_ZOOM = 35;
 const MAX_PANELS = 6;
@@ -31,6 +33,7 @@ const REGION_LABELS = ['NORTH AMERICA', 'SOUTH AMERICA', 'EUROPE', 'AFRICA', 'AS
 const TYPE_LABELS = FLOOD_TYPES.map((t) => FLOOD_TYPE_META[t].short.toUpperCase());
 
 const OVERLAY_AREA_RINGS_KM2 = [10_000, 100_000, 500_000, 2_000_000] as const;
+const FLOW_DIST_TICKS_KM = [250, 500, 1000, 1500] as const;
 const FIELD_DUR_TICKS = [1, 3, 7, 14, 30, 90, 250] as const;
 const FIELD_AREA_TICKS = [1_000, 10_000, 100_000, 1_000_000] as const;
 const MAG_MIN = 2.6;
@@ -158,6 +161,7 @@ class Tween {
   private from: number[];
   private to: number[];
   private start = -Infinity;
+  private renderedFinal = true;
   constructor(
     initial: number[],
     private readonly duration: number,
@@ -165,14 +169,24 @@ class Tween {
     this.from = initial.slice();
     this.to = initial.slice();
   }
-  value(now: number): number[] {
+  peek(now: number): number[] {
     const e = easeInOutCubic(clamp01((now - this.start) / this.duration));
     return this.from.map((f, i) => lerp(f, this.to[i], e));
   }
+  value(now: number): number[] {
+    const t = clamp01((now - this.start) / this.duration);
+    if (t >= 1) this.renderedFinal = true;
+    const e = easeInOutCubic(t);
+    return this.from.map((f, i) => lerp(f, this.to[i], e));
+  }
   retarget(to: number[], now: number): void {
-    this.from = this.value(now);
+    this.from = this.peek(now);
     this.to = to.slice();
     this.start = now;
+    this.renderedFinal = false;
+  }
+  active(): boolean {
+    return !this.renderedFinal;
   }
 }
 
@@ -183,17 +197,16 @@ interface Prepared {
   hemi: 0 | 1;
   grp: number;
   pgrp: number;
-  /** Principal-axis-aligned contour (km from centroid, major axis along +x). */
+  /** Start->End chord-aligned contour (km from centroid, source->end chord along +x). */
   px: Float32Array;
   py: Float32Array;
-  /** Principal-axis-aligned trajectory spine (upstream -> downstream, flowing +x). */
+  /** Start->End chord-aligned trajectory spine (upstream source -> downstream end along +x). */
   ptx: Float32Array;
   pty: Float32Array;
-  /** Origin-anchored trajectory spine (upstream at 0,0) for Overlay flow plume. */
-  atx: Float32Array;
-  aty: Float32Array;
-  /** Normalized local valley half-width along trajectory stations (0.25..1). */
+  /** Normalized local valley half-width along trajectory stations (0.28..1). */
   twNorm: Float32Array;
+  /** Straight source-to-end chord distance in km. */
+  straight: number;
   /** Equivalent-circle radius of the polygon in km (sqrt(polyArea / pi)). */
   rNorm: number;
   /** Farthest vertex radius in km. */
@@ -203,8 +216,6 @@ interface Prepared {
   my: Float32Array;
   mtx: Float32Array;
   mty: Float32Array;
-  /** Duration sqrt factor normalized for By-duration scale mode. */
-  durFactor: number;
   /** Field coordinates in [0, 1] (log duration, log area). */
   fieldX: number;
   fieldY: number;
@@ -228,13 +239,17 @@ interface Prepared {
   /** Animated visibility & filter pass flag. */
   alpha: number;
   target: boolean;
-  /** Projected screen-space polygon & bounds for current frame. */
+  /** Projected screen-space polygon, trajectory, centroid, source & end points for current frame. */
   sx: Float32Array;
   sy: Float32Array;
   stx: Float32Array;
   sty: Float32Array;
   scx: number;
   scy: number;
+  ssrcx: number;
+  ssrcy: number;
+  sendx: number;
+  sendy: number;
   bMinX: number;
   bMaxX: number;
   bMinY: number;
@@ -247,21 +262,38 @@ interface Prepared {
 }
 
 interface Dim {
-  /** Overlay: px per km for real scale, target equiv radius for equal, target radius for duration. */
-  kO: number;
-  peqO: number;
-  pdurO: number;
-  /** Miniature footprint sizing for Field / Radial / Timeline views. */
+  /** Flow view scales: edge-anchored (Source/End) vs Centre-anchored. */
+  kFlEdge: number;
+  kFlCtr: number;
+  peqFlEdge: number;
+  peqFlCtr: number;
+  pfxFl: number;
+  /** Drop view scales: edge-anchored (Source/End) vs Centre-anchored. */
+  kDrEdge: number;
+  kDrCtr: number;
+  peqDrEdge: number;
+  peqDrCtr: number;
+  pfxDr: number;
+  /** Field miniature sizing. */
   kMini: number;
   peqMini: number;
-  pdurMini: number;
-  kRad: number;
-  peqRad: number;
-  pdurRad: number;
-  kTime: number;
-  peqTime: number;
-  pdurTime: number;
-  /** Radial inner/outer ring radii (px). */
+  pfxMini: number;
+  /** Radial view scales: edge-anchored sunburst vs Centre-anchored magnitude rings. */
+  kRadEdge: number;
+  peqRadEdge: number;
+  pfxRadEdge: number;
+  kRadCtr: number;
+  peqRadCtr: number;
+  pfxRadCtr: number;
+  /** Timeline view scales: edge-anchored rising vs Centre-anchored magnitude height. */
+  kTimeEdge: number;
+  peqTimeEdge: number;
+  pfxTimeEdge: number;
+  kTimeCtr: number;
+  peqTimeCtr: number;
+  pfxTimeCtr: number;
+  /** Radial core hub, magnitude inner & outer ring radii (px). */
+  radCore: number;
   radInner: number;
   radOuter: number;
   /** Map px per degree. */
@@ -274,6 +306,12 @@ interface Geo {
   vw: number;
   vh: number;
   mk: number;
+  /** Flow horizontal start (Source) and end (End point) anchors (world px). */
+  flowX0: number;
+  flowX1: number;
+  /** Drop vertical start (Source bottom) and end (End point top) anchors (world px). */
+  dropY0: number;
+  dropY1: number;
   /** Field plot bounds (world px). */
   fx0: number;
   fx1: number;
@@ -300,12 +338,14 @@ export class DelugeEngine {
   private floods: Prepared[] = [];
   private floodsByDepth: Prepared[] = [];
   private view: ViewState | null = null;
-  private weightTween = new Tween([1, 0, 0, 0, 0], TRANSITION_MS);
+  private weightTween = new Tween([1, 0, 0, 0, 0, 0], TRANSITION_MS);
   private renderTween = new Tween([1, 0, 0], TRANSITION_MS);
+  private anchorTween = new Tween([1, 0, 0], TRANSITION_MS);
   private scaleTween = new Tween([1, 0, 0], TRANSITION_MS);
   private splitTween = new Tween([0], TRANSITION_MS);
   private colorBy: ColorMode = 'magnitude';
   private curRenderWeight: [number, number, number] = [1, 0, 0];
+  private progress = 1;
   private tMin = 1985;
   private tMax = 2020;
   private intensity = 0.65;
@@ -315,6 +355,7 @@ export class DelugeEngine {
   private raf = 0;
   private last = 0;
   private running = false;
+  private dirty = true;
   private pointer: { x: number; y: number } | null = null;
   private hovered: Prepared | null = null;
   private hoverDim = 0;
@@ -346,6 +387,7 @@ export class DelugeEngine {
   private insets: Insets = { top: 0, right: 0, bottom: 0, left: 0 };
   private rect = { x0: 0, y0: 0, w: 1, h: 1 };
   private reach90 = 420;
+  private straight90 = 580;
   private shift = 0;
   private shiftTarget = 0;
   private intro = 1;
@@ -371,23 +413,55 @@ export class DelugeEngine {
   }
 
   private blankGeo(): Geo {
-    return { cx: 0, cy: 0, vw: 1, vh: 1, mk: 1, fx0: 0, fx1: 1, fy0: 1, fy1: 0, t0x: 0, t1x: 1, ty0: 1, tH: 1 };
+    return {
+      cx: 0,
+      cy: 0,
+      vw: 1,
+      vh: 1,
+      mk: 1,
+      flowX0: 0,
+      flowX1: 1,
+      dropY0: 1,
+      dropY1: 0,
+      fx0: 0,
+      fx1: 1,
+      fy0: 1,
+      fy1: 0,
+      t0x: 0,
+      t1x: 1,
+      ty0: 1,
+      tH: 1,
+    };
   }
 
   private blankDim(): Dim {
     return {
-      kO: 1,
-      peqO: 1,
-      pdurO: 1,
+      kFlEdge: 1,
+      kFlCtr: 1,
+      peqFlEdge: 1,
+      peqFlCtr: 1,
+      pfxFl: 1,
+      kDrEdge: 1,
+      kDrCtr: 1,
+      peqDrEdge: 1,
+      peqDrCtr: 1,
+      pfxDr: 1,
       kMini: 1,
       peqMini: 1,
-      pdurMini: 1,
-      kRad: 1,
-      peqRad: 1,
-      pdurRad: 1,
-      kTime: 1,
-      peqTime: 1,
-      pdurTime: 1,
+      pfxMini: 1,
+      kRadEdge: 1,
+      peqRadEdge: 1,
+      pfxRadEdge: 1,
+      kRadCtr: 1,
+      peqRadCtr: 1,
+      pfxRadCtr: 1,
+      kTimeEdge: 1,
+      peqTimeEdge: 1,
+      pfxTimeEdge: 1,
+      kTimeCtr: 1,
+      peqTimeCtr: 1,
+      pfxTimeCtr: 1,
+      radCore: 1,
       radInner: 1,
       radOuter: 2,
       mk: 1,
@@ -404,6 +478,7 @@ export class DelugeEngine {
     t.ty = py - (py - t.ty) * r;
     t.z = z1;
     if (immediate) Object.assign(this.cam, t);
+    this.dirty = true;
   }
 
   zoomBy(factor: number): void {
@@ -412,6 +487,7 @@ export class DelugeEngine {
 
   resetCamera = (): void => {
     this.camTarget = { z: 1, tx: 0, ty: 0 };
+    this.dirty = true;
   };
 
   private onWheel = (e: WheelEvent): void => {
@@ -441,6 +517,7 @@ export class DelugeEngine {
         this.camTarget.ty += dy;
         this.cam.tx += dx;
         this.cam.ty += dy;
+        this.dirty = true;
         if (!this.dragging) {
           this.dragging = true;
           this.updateCursor();
@@ -461,6 +538,7 @@ export class DelugeEngine {
         this.zoomAt(m1.x - r.left, m1.y - r.top, d1 / d0, true);
       }
       this.dragging = true;
+      this.dirty = true;
     }
     this.pointers.set(e.pointerId, cur);
   };
@@ -469,6 +547,7 @@ export class DelugeEngine {
     this.pointers.delete(e.pointerId);
     if (this.pointers.size === 0 && this.dragging) {
       this.dragging = false;
+      this.dirty = true;
       this.updateCursor();
     }
   };
@@ -486,16 +565,11 @@ export class DelugeEngine {
     this.computeSplitStats();
     this.assignGroups(this.curLayout.key);
 
-    // 92nd-percentile farthest vertex radius (km) so Overlay real-area scale fits cleanly.
+    // 92nd-percentile farthest vertex radius & 90th-percentile straight Source->End reach (km)
     const reaches = this.floods.map((p) => p.rMax).sort((a, b) => a - b);
     this.reach90 = Math.max(120, reaches[Math.floor(reaches.length * 0.92)] ?? 450);
-
-    // Normalize duration factor relative to 92nd-percentile sqrt(dur).
-    const durs = this.floods.map((p) => Math.sqrt(p.f.dur)).sort((a, b) => a - b);
-    const dur92 = Math.max(2, durs[Math.floor(durs.length * 0.92)] ?? 6);
-    for (const p of this.floods) {
-      p.durFactor = Math.min(1.6, Math.max(0.18, Math.sqrt(p.f.dur) / dur92));
-    }
+    const straights = this.floods.map((p) => p.straight).sort((a, b) => a - b);
+    this.straight90 = Math.max(160, straights[Math.floor(straights.length * 0.9)] ?? 580);
 
     if (this.floods.length > 0) {
       let lo = Infinity;
@@ -516,6 +590,7 @@ export class DelugeEngine {
 
     this.setHover(null);
     this.applyFilters();
+    this.dirty = true;
   }
 
   setView(next: ViewState): void {
@@ -523,6 +598,7 @@ export class DelugeEngine {
     const prev = this.view;
     this.view = next;
     this.colorBy = next.colorBy;
+    this.progress = clamp01(next.progress);
 
     if (!prev || prev.mode !== next.mode) {
       this.weightTween.retarget(
@@ -533,6 +609,12 @@ export class DelugeEngine {
     if (!prev || prev.render !== next.render) {
       this.renderTween.retarget(
         RENDERS.map((r) => (r === next.render ? 1 : 0)),
+        now,
+      );
+    }
+    if (!prev || prev.anchor !== next.anchor) {
+      this.anchorTween.retarget(
+        ANCHORS.map((a) => (a === next.anchor ? 1 : 0)),
         now,
       );
     }
@@ -550,6 +632,7 @@ export class DelugeEngine {
       this.resetCamera();
     }
     this.applyFilters();
+    this.dirty = true;
   }
 
   private computeSplitStats(): void {
@@ -657,7 +740,7 @@ export class DelugeEngine {
     }
     if (cur.split) {
       setTarget(0);
-      if (this.splitTween.value(now)[0] > 0.003) return;
+      if (this.splitTween.peek(now)[0] > 0.003) return;
       if (!want.split) {
         this.curLayout = { split: false, key: cur.key };
         return;
@@ -670,10 +753,12 @@ export class DelugeEngine {
 
   setIntensity(v: number): void {
     this.intensity = Math.min(2, Math.max(0.2, v));
+    this.dirty = true;
   }
 
   setInsets(insets: Insets): void {
     this.insets = insets;
+    this.dirty = true;
   }
 
   playStart(rate: number, dur: number): void {
@@ -687,31 +772,46 @@ export class DelugeEngine {
     pl.t1 = f ? f.yearMax + 1 : this.tMax;
     pl.month = -1;
     this.setHover(null);
+    this.dirty = true;
   }
 
   playToggle(): boolean {
     if (!this.play.active) return false;
     this.play.running = !this.play.running;
+    this.dirty = true;
     return this.play.running;
   }
 
   playSetSpeed(rate: number, dur: number): void {
     this.play.rate = rate;
     this.play.dur = dur;
+    this.dirty = true;
   }
 
   playStop(): void {
     this.play.active = false;
     this.play.running = false;
     this.cb.onPlayClock?.(null);
+    this.dirty = true;
   }
 
   setShift(px: number): void {
     this.shiftTarget = px;
+    this.dirty = true;
   }
 
   setPointer(x: number | null, y = 0): void {
-    this.pointer = x === null ? null : { x, y };
+    if (x === null) {
+      if (this.pointer !== null) {
+        this.pointer = null;
+        this.dirty = true;
+      }
+      return;
+    }
+    if (!this.pointer || this.pointer.x !== x || this.pointer.y !== y) {
+      this.pointer = { x, y };
+      this.dirty = true;
+    }
   }
 
   resize(): void {
@@ -723,11 +823,13 @@ export class DelugeEngine {
     this.canvas.height = Math.round(this.H * this.dpr);
     this.canvas.style.width = `${this.W}px`;
     this.canvas.style.height = `${this.H}px`;
+    this.dirty = true;
   }
 
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.dirty = true;
     this.last = performance.now();
     this.raf = requestAnimationFrame(this.frame);
   }
@@ -748,18 +850,20 @@ export class DelugeEngine {
 
   private prepare(f: Flood): Prepared {
     const n = f.x.length;
+    const m = f.tx.length;
     const px = new Float32Array(n);
     const py = new Float32Array(n);
     const mx = new Float32Array(n);
     const my = new Float32Array(n);
 
-    // Rotate polygon and trajectory by -f.ang so major axis is horizontal and flow runs upstream (-x) -> downstream (+x)
-    const ca = Math.cos(-f.ang);
-    const sa = Math.sin(-f.ang);
-    const m = f.tx.length;
-    const rx0 = f.tx[0] * ca - f.ty[0] * sa;
-    const rxLast = f.tx[m - 1] * ca - f.ty[m - 1] * sa;
-    const flipX = rxLast < rx0 ? -1 : 1;
+    // Rotate both polygon and trajectory by -seAng so the exact Source -> End chord lies along +x
+    const dxSE = f.tx[m - 1] - f.tx[0];
+    const dySE = f.ty[m - 1] - f.ty[0];
+    const seDist = Math.hypot(dxSE, dySE);
+    const seAng = seDist > 1e-4 ? Math.atan2(dySE, dxSE) : f.ang;
+    const ca = Math.cos(-seAng);
+    const sa = Math.sin(-seAng);
+    const straight = Math.max(5, seDist);
 
     let rMax = 1;
     let polyArea2 = 0;
@@ -771,8 +875,8 @@ export class DelugeEngine {
     for (let i = 0; i < n; i++) {
       const xi = f.x[i];
       const yi = f.y[i];
-      const rx = (xi * ca - yi * sa) * flipX;
-      const ry = (xi * sa + yi * ca) * flipX;
+      const rx = xi * ca - yi * sa;
+      const ry = xi * sa + yi * ca;
       px[i] = rx;
       py[i] = ry;
       const r = Math.hypot(rx, ry);
@@ -788,11 +892,9 @@ export class DelugeEngine {
     const polyArea = Math.max(10, Math.abs(polyArea2) * 0.5);
     const rNorm = Math.max(3, Math.sqrt(polyArea / Math.PI));
 
-    // Trajectory spine (10 stations upstream -> downstream) in the exact same frame as px/py
+    // Trajectory spine (10 stations upstream Source -> downstream End) in the exact same frame as px/py
     const ptx = new Float32Array(m);
     const pty = new Float32Array(m);
-    const atx = new Float32Array(m);
-    const aty = new Float32Array(m);
     const mtx = new Float32Array(m);
     const mty = new Float32Array(m);
     const twNorm = new Float32Array(m);
@@ -803,18 +905,11 @@ export class DelugeEngine {
     for (let k = 0; k < m; k++) {
       const xi = f.tx[k];
       const yi = f.ty[k];
-      const rx = (xi * ca - yi * sa) * flipX;
-      const ry = (xi * sa + yi * ca) * flipX;
-      ptx[k] = rx;
-      pty[k] = ry;
+      ptx[k] = xi * ca - yi * sa;
+      pty[k] = xi * sa + yi * ca;
       mtx[k] = lon0 + xi / (KM_PER_DEG * cosLat);
       mty[k] = Math.max(-85, Math.min(85, f.lat + yi / KM_PER_DEG));
       twNorm[k] = 0.28 + 0.72 * (f.tw[k] / maxW);
-    }
-    // Origin-anchored spine for Overlay trajectory flow (upstream head at 0,0)
-    for (let k = 0; k < m; k++) {
-      atx[k] = ptx[k] - ptx[0];
-      aty[k] = pty[k] - pty[0];
     }
 
     // Deterministic sub-day micro-offset for Field x-axis so discrete integer days don't collapse into rigid stripes
@@ -842,16 +937,14 @@ export class DelugeEngine {
       py,
       ptx,
       pty,
-      atx,
-      aty,
       twNorm,
+      straight,
       rNorm,
       rMax,
       mx,
       my,
       mtx,
       mty,
-      durFactor: 0.5,
       fieldX,
       fieldY,
       magNorm,
@@ -875,6 +968,10 @@ export class DelugeEngine {
       sty: new Float32Array(m),
       scx: 0,
       scy: 0,
+      ssrcx: 0,
+      ssrcy: 0,
+      sendx: 0,
+      sendy: 0,
       bMinX: 0,
       bMaxX: 0,
       bMinY: 0,
@@ -912,6 +1009,7 @@ export class DelugeEngine {
   private setHover(p: Prepared | null): void {
     if (this.hovered === p) return;
     this.hovered = p;
+    this.dirty = true;
     this.cb.onHover(p ? p.f : null);
     this.updateCursor();
   }
@@ -924,28 +1022,57 @@ export class DelugeEngine {
     const dt = Math.min(0.1, Math.max(0, (now - this.last) / 1000));
     this.last = now;
     try {
-      this.update(dt);
-      this.draw(now);
+      const moving = this.update(dt, now);
+      if (moving || this.dirty) {
+        this.dirty = false;
+        this.draw(now);
+      }
     } catch (err) {
       console.error('[deluge] frame error', err);
     }
   };
 
-  private update(dt: number): void {
+  private update(dt: number, now: number): boolean {
+    this.reconcileLayout(now);
+    let moving =
+      this.weightTween.active() ||
+      this.renderTween.active() ||
+      this.anchorTween.active() ||
+      this.scaleTween.active() ||
+      this.splitTween.active() ||
+      this.swapActive;
+
     const fade = 1 - Math.exp(-dt * 9);
     for (const p of this.floods) {
       const t = p.target ? 1 : 0;
-      p.alpha += (t - p.alpha) * fade;
-      if (Math.abs(t - p.alpha) < 0.002) p.alpha = t;
+      if (p.alpha !== t) {
+        p.alpha += (t - p.alpha) * fade;
+        if (Math.abs(t - p.alpha) < 0.002) p.alpha = t;
+        moving = true;
+      }
     }
-    this.hoverDim += ((this.hovered ? 1 : 0) - this.hoverDim) * (1 - Math.exp(-dt * 10));
-    this.shift += (this.shiftTarget - this.shift) * (1 - Math.exp(-dt * 10));
-    if (Math.abs(this.shiftTarget - this.shift) < 0.05) this.shift = this.shiftTarget;
-    this.reconcileLayout(performance.now());
-    if (this.intro < 1) this.intro = Math.min(1, this.intro + dt / 1.4);
+
+    const hTarget = this.hovered ? 1 : 0;
+    if (this.hoverDim !== hTarget) {
+      this.hoverDim += (hTarget - this.hoverDim) * (1 - Math.exp(-dt * 10));
+      if (Math.abs(hTarget - this.hoverDim) < 0.002) this.hoverDim = hTarget;
+      moving = true;
+    }
+
+    if (this.shift !== this.shiftTarget) {
+      this.shift += (this.shiftTarget - this.shift) * (1 - Math.exp(-dt * 10));
+      if (Math.abs(this.shiftTarget - this.shift) < 0.05) this.shift = this.shiftTarget;
+      moving = true;
+    }
+
+    if (this.intro < 1) {
+      this.intro = Math.min(1, this.intro + dt / 1.4);
+      moving = true;
+    }
 
     const pl = this.play;
     if (pl.active && pl.running) {
+      moving = true;
       pl.clock += pl.rate * dt;
       const m = Math.floor(pl.clock * 12);
       if (m !== pl.month) {
@@ -962,17 +1089,23 @@ export class DelugeEngine {
     const ease = 1 - Math.exp(-dt * 14);
     const c = this.cam;
     const t = this.camTarget;
-    c.z += (t.z - c.z) * ease;
-    c.tx += (t.tx - c.tx) * ease;
-    c.ty += (t.ty - c.ty) * ease;
-    if (Math.abs(t.z - c.z) < 1e-4 && Math.abs(t.tx - c.tx) < 0.01 && Math.abs(t.ty - c.ty) < 0.01) {
-      Object.assign(c, t);
+    if (c.z !== t.z || c.tx !== t.tx || c.ty !== t.ty) {
+      c.z += (t.z - c.z) * ease;
+      c.tx += (t.tx - c.tx) * ease;
+      c.ty += (t.ty - c.ty) * ease;
+      if (Math.abs(t.z - c.z) < 1e-4 && Math.abs(t.tx - c.tx) < 0.01 && Math.abs(t.ty - c.ty) < 0.01) {
+        Object.assign(c, t);
+      }
+      moving = true;
     }
+
+    return moving;
   }
 
-  private computeGeos(now: number): { w: number[]; s: number; ws: number[] } {
+  private computeGeos(now: number): { w: number[]; s: number; ws: number[]; aw: number[] } {
     const w = this.weightTween.value(now);
     const ws = this.scaleTween.value(now);
+    const aw = this.anchorTween.value(now);
     const s = this.splitTween.value(now)[0];
     const { right, top, bottom } = this.insets;
     const left = this.insets.left + this.shift;
@@ -984,7 +1117,7 @@ export class DelugeEngine {
       this.prevSnap.grid = this.fillLayout(this.prevSnap.n, s, this.prevSnap.geos, this.prevSnap.dim);
       if (this.swapTween.value(now)[0] >= 0.999) this.swapActive = false;
     }
-    return { w, s, ws };
+    return { w, s, ws, aw };
   }
 
   private fillLayout(n: number, s: number, geos: Geo[], d: Dim): { cols: number; rows: number } {
@@ -1008,32 +1141,54 @@ export class DelugeEngine {
     const vh = lerp(Vh, Vh / rows, s);
     const m = Math.min(vw, vh);
 
-    // Overlay sizing: fits 92nd-percentile footprint cleanly within panel
-    d.kO = (0.37 * m) / this.reach90;
-    d.peqO = 0.27 * m;
-    d.pdurO = 0.31 * m;
+    const padX = Math.max(26, Math.min(54, vw * 0.095));
+    const padY = Math.max(28, Math.min(48, vh * 0.115));
 
-    // Miniature polygon sizing for Field / Radial / Timeline so individual footprints stay legible
+    // Flow (horizontal Start -> End) and Drop (vertical Start -> End) spans
+    const flowSpan = Math.min(vw * lerp(0.62, 0.65, s), vh * 0.88);
+    const dropSpan = Math.min(vh * lerp(0.62, 0.65, s), vw * 0.82);
+
+    d.kFlEdge = Math.min((flowSpan * 0.62) / this.straight90, (vh * 0.3) / this.reach90);
+    d.kFlCtr = (0.37 * m) / this.reach90;
+    d.peqFlEdge = 0.2 * m;
+    d.peqFlCtr = 0.27 * m;
+    d.pfxFl = flowSpan;
+
+    d.kDrEdge = Math.min((dropSpan * 0.6) / this.straight90, (vw * 0.3) / this.reach90);
+    d.kDrCtr = (0.37 * m) / this.reach90;
+    d.peqDrEdge = 0.2 * m;
+    d.peqDrCtr = 0.27 * m;
+    d.pfxDr = dropSpan;
+
+    // Miniature polygon sizing for Field and Centre-anchored Radial / Timeline
     const miniBase = Math.max(5.5, Math.min(18, m * 0.025));
     d.kMini = (miniBase * 2.2) / this.reach90;
     d.peqMini = miniBase * 0.72;
-    d.pdurMini = miniBase * 1.15;
+    d.pfxMini = miniBase * 1.9;
 
-    d.kRad = (miniBase * 2.1) / this.reach90;
-    d.peqRad = miniBase * 0.68;
-    d.pdurRad = miniBase * 1.05;
-
-    d.kTime = (miniBase * 2.2) / this.reach90;
-    d.peqTime = miniBase * 0.7;
-    d.pdurTime = miniBase * 1.1;
-
-    // Tighter radial ring in split mode so year labels never collide across cell dividers
-    d.radInner = lerp(0.09, 0.068, s) * m;
+    // Radial rings: central hub (Source/End) + magnitude rings (Centre)
+    d.radCore = lerp(0.055, 0.042, s) * m;
+    d.radInner = lerp(0.11, 0.08, s) * m;
     d.radOuter = lerp(0.41, 0.315, s) * m;
-    d.mk = Math.min((vw * 0.94) / 360, (vh * 0.92) / 160);
+    const radSpan = Math.max(24, d.radOuter - d.radCore);
 
-    const padX = Math.max(26, Math.min(54, vw * 0.095));
-    const padY = Math.max(28, Math.min(48, vh * 0.115));
+    d.kRadEdge = (radSpan * 0.72) / this.straight90;
+    d.peqRadEdge = radSpan * 0.19;
+    d.pfxRadEdge = radSpan * 0.92;
+    d.kRadCtr = (miniBase * 2.1) / this.reach90;
+    d.peqRadCtr = miniBase * 0.68;
+    d.pfxRadCtr = miniBase * 1.85;
+
+    // Timeline rising height (Source/End) vs magnitude height (Centre)
+    const tHRef = Math.max(60, vh - 2 * padY - 26);
+    d.kTimeEdge = (tHRef * 0.68) / this.straight90;
+    d.peqTimeEdge = tHRef * 0.14;
+    d.pfxTimeEdge = tHRef * 0.86;
+    d.kTimeCtr = (miniBase * 2.2) / this.reach90;
+    d.peqTimeCtr = miniBase * 0.7;
+    d.pfxTimeCtr = miniBase * 1.9;
+
+    d.mk = Math.min((vw * 0.94) / 360, (vh * 0.92) / 160);
 
     for (let h = 0; h < MAX_PANELS; h++) {
       const g = geos[h];
@@ -1045,6 +1200,11 @@ export class DelugeEngine {
       g.vh = vh;
       g.mk = d.mk;
 
+      g.flowX0 = g.cx - flowSpan * 0.5;
+      g.flowX1 = g.cx + flowSpan * 0.5;
+      g.dropY0 = g.cy + dropSpan * 0.48;
+      g.dropY1 = g.cy - dropSpan * 0.52;
+
       // Field plot bounds (Duration x Area)
       g.fx0 = g.cx - vw / 2 + padX + 12;
       g.fx1 = g.cx + vw / 2 - padX;
@@ -1055,7 +1215,7 @@ export class DelugeEngine {
       g.t0x = g.cx - vw / 2 + padX;
       g.t1x = g.cx + vw / 2 - padX;
       g.ty0 = g.cy + vh / 2 - padY - 14;
-      g.tH = Math.max(60, vh - 2 * padY - 26);
+      g.tH = tHRef;
     }
     return { cols, rows };
   }
@@ -1066,6 +1226,10 @@ export class DelugeEngine {
     out.vw = lerp(a.vw, b.vw, e);
     out.vh = lerp(a.vh, b.vh, e);
     out.mk = lerp(a.mk, b.mk, e);
+    out.flowX0 = lerp(a.flowX0, b.flowX0, e);
+    out.flowX1 = lerp(a.flowX1, b.flowX1, e);
+    out.dropY0 = lerp(a.dropY0, b.dropY0, e);
+    out.dropY1 = lerp(a.dropY1, b.dropY1, e);
     out.fx0 = lerp(a.fx0, b.fx0, e);
     out.fx1 = lerp(a.fx1, b.fx1, e);
     out.fy0 = lerp(a.fy0, b.fy0, e);
@@ -1087,9 +1251,12 @@ export class DelugeEngine {
 
   private draw(now: number): void {
     const { ctx, W, H, dpr } = this;
-    const { w, s, ws } = this.computeGeos(now);
-    const [wO, wF, wR, wT, wM] = w;
-    const [wsR, wsE, wsD] = ws;
+    const { w, s, ws, aw } = this.computeGeos(now);
+    const [wFl, wDr, wF, wR, wT, wM] = w;
+    const [wsR, wsE, wsFx] = ws;
+    const [wSrc, wCtr, wEnd] = aw;
+    const wEdge = wSrc + wEnd;
+    const wBundle = wFl + wDr;
     const rw = this.renderTween.value(now);
     const [wSurf, wTraj, wDepth] = rw;
     this.curRenderWeight = [wSurf, wTraj, wDepth];
@@ -1104,13 +1271,11 @@ export class DelugeEngine {
     ctx.fillStyle = BG;
     ctx.fillRect(0, 0, W, H);
 
-    // Guides & geographic backdrop (Overlay guides draw after floods in Depth/Trajectory so labels never get submerged)
+    // Guides & geographic backdrop (Flow/Drop guides draw after floods so labels & ticks stay crisp)
     if (wM * ax > 0.01) this.drawLand(wM * ax, s);
-    const overlayOnTop = wDepth + wTraj > 0.25;
-    if (wO * ax > 0.01 && !overlayOnTop) this.drawOverlayGuides(wO * ax, wsR, wsE, wTraj, s);
     if (wF * ax > 0.01) this.drawFieldAxes(wF * ax, s);
-    if (wR * ax > 0.01) this.drawRadialGuides(wR * ax, s);
-    if (wT * ax > 0.01) this.drawTimeAxis(wT * ax, s);
+    if (wR * ax > 0.01) this.drawRadialGuides(wR * ax, aw, wsFx, dm, s);
+    if (wT * ax > 0.01) this.drawTimeAxis(wT * ax, aw, wsFx, dm, s);
 
     if (s > 0.005) {
       this.drawPanelChrome(s * ax, this.grid, this.panelLabels, this.geos, this.nGroups, W, H, dpr);
@@ -1123,43 +1288,93 @@ export class DelugeEngine {
     const needPoly = wSurf + wDepth > 0.005;
     const needTraj = wTraj > 0.005;
 
-    // Shared projection helper so a flood's polygon and curved trajectory ALWAYS share the
-    // exact same screen-space position, scale, and orientation in every view and layer mode.
+    // Shared projection helper so a flood's polygon, trajectory, and source/end anchors ALWAYS
+    // share the exact same screen-space position, scale, and orientation across every view and layer.
     const projectFlood = (p: Prepared, doPoly: boolean, doTraj: boolean): void => {
       const g = this.swapActive
         ? this.blendGeo(this.scratchGeo, this.prevSnap.geos[p.pgrp], this.geos[p.grp], swapE)
         : this.geos[p.grp];
 
       const invR = 1 / p.rNorm;
+      const invS = 1 / p.straight;
+
+      const kFl = wEdge * dm.kFlEdge + wCtr * dm.kFlCtr;
+      const peqFl = wEdge * dm.peqFlEdge + wCtr * dm.peqFlCtr;
+      const sFl = wsR * kFl + wsE * (peqFl * invR) + wsFx * (dm.pfxFl * invS);
+
+      const kDr = wEdge * dm.kDrEdge + wCtr * dm.kDrCtr;
+      const peqDr = wEdge * dm.peqDrEdge + wCtr * dm.peqDrCtr;
+      const sDr = wsR * kDr + wsE * (peqDr * invR) + wsFx * (dm.pfxDr * invS);
+
       const realMiniClamp = Math.min(34 * invR, Math.max(2.6 * invR, dm.kMini));
-      const realRadClamp = Math.min(30 * invR, Math.max(2.4 * invR, dm.kRad));
-      const realTimeClamp = Math.min(32 * invR, Math.max(2.5 * invR, dm.kTime));
+      const sF = wsR * realMiniClamp + wsE * (dm.peqMini * invR) + wsFx * (dm.pfxMini * invS);
 
-      const sO = wsR * dm.kO + wsE * (dm.peqO * invR) + wsD * (dm.pdurO * p.durFactor * invR);
-      const sF = wsR * realMiniClamp + wsE * (dm.peqMini * invR) + wsD * (dm.pdurMini * p.durFactor * invR);
-      const sR = wsR * realRadClamp + wsE * (dm.peqRad * invR) + wsD * (dm.pdurRad * p.durFactor * invR);
-      const sT = wsR * realTimeClamp + wsE * (dm.peqTime * invR) + wsD * (dm.pdurTime * p.durFactor * invR);
+      const realRadEdge = Math.min(dm.pfxRadEdge * 1.25 * invS, dm.kRadEdge);
+      const realRadCtr = Math.min(30 * invR, Math.max(2.4 * invR, dm.kRadCtr));
+      const sR =
+        wEdge * (wsR * realRadEdge + wsE * (dm.peqRadEdge * invR) + wsFx * (dm.pfxRadEdge * invS)) +
+        wCtr * (wsR * realRadCtr + wsE * (dm.peqRadCtr * invR) + wsFx * (dm.pfxRadCtr * invS));
 
-      // Unified Overlay transform: centered at (g.cx, g.cy) in Surface/Depth, smoothly
-      // shifting so upstream head (ptx[0], pty[0]) anchors at flowX0 in Trajectory mode.
-      const flowX0 = g.cx - g.vw * 0.34;
-      const sOEff = lerp(sO, sO * 0.72, wTraj);
-      const oxBase = lerp(g.cx, flowX0 - p.ptx[0] * sOEff, wTraj);
-      const oyBase = lerp(g.cy, g.cy + p.pty[0] * sOEff, wTraj);
+      const realTimeEdge = Math.min(dm.pfxTimeEdge * 1.25 * invS, dm.kTimeEdge);
+      const realTimeCtr = Math.min(32 * invR, Math.max(2.5 * invR, dm.kTimeCtr));
+      const sT =
+        wEdge * (wsR * realTimeEdge + wsE * (dm.peqTimeEdge * invR) + wsFx * (dm.pfxTimeEdge * invS)) +
+        wCtr * (wsR * realTimeCtr + wsE * (dm.peqTimeCtr * invR) + wsFx * (dm.pfxTimeCtr * invS));
 
-      // View centroids in world space
+      // Anchor offset in chord-aligned km frame: Source -> ptx[0], Centre -> (0,0), End -> ptx[m-1]
+      const offX = wSrc * p.ptx[0] + wEnd * p.ptx[p.m - 1];
+      const offY = wSrc * p.pty[0] + wEnd * p.pty[p.m - 1];
+
+      // View origins in world space
+      const flOx = wSrc * g.flowX0 + wCtr * g.cx + wEnd * g.flowX1;
+      const drOy = wSrc * g.dropY0 + wCtr * g.cy + wEnd * g.dropY1;
+
       const fcx = g.fx0 + p.fieldX * (g.fx1 - g.fx0);
       const fcy = g.fy0 - p.fieldY * (g.fy0 - g.fy1);
 
-      const radDist = dm.radInner + p.magNorm * (dm.radOuter - dm.radInner);
-      const rcx = g.cx + p.sr * radDist;
-      const rcy = g.cy - p.cr * radDist;
-
-      const tcx = g.t0x + p.tf * (g.t1x - g.t0x);
-      const tcy = g.ty0 - p.magNorm * g.tH;
-
+      const radDist =
+        wSrc * dm.radCore +
+        wCtr * (dm.radInner + p.magNorm * (dm.radOuter - dm.radInner)) +
+        wEnd * (dm.radCore + dm.pfxRadEdge);
       const cr = p.cr;
       const sr = p.sr;
+      const rcx = g.cx + sr * radDist;
+      const rcy = g.cy - cr * radDist;
+
+      const tcx = g.t0x + p.tf * (g.t1x - g.t0x);
+      const tiOy = wSrc * g.ty0 + wCtr * (g.ty0 - p.magNorm * g.tH) + wEnd * (g.ty0 - dm.pfxTimeEdge);
+
+      const mapPtX = (lx: number, ly: number, mlon: number): number => {
+        const u = lx - offX;
+        const v = ly - offY;
+        const rxR = u * sr - v * cr;
+        return (
+          (wFl * (flOx + u * sFl) +
+            wDr * (g.cx - v * sDr) +
+            wF * (fcx + lx * sF) +
+            wR * (rcx + rxR * sR) +
+            wT * (tcx - v * sT) +
+            wM * (g.cx + mlon * g.mk)) *
+            z +
+          tx
+        );
+      };
+
+      const mapPtY = (lx: number, ly: number, mlat: number): number => {
+        const u = lx - offX;
+        const v = ly - offY;
+        const ryR = u * cr + v * sr;
+        return (
+          (wFl * (g.cy - v * sFl) +
+            wDr * (drOy - u * sDr) +
+            wF * (fcy - ly * sF) +
+            wR * (rcy - ryR * sR) +
+            wT * (tiOy - u * sT) +
+            wM * (g.cy - mlat * g.mk)) *
+            z +
+          ty
+        );
+      };
 
       if (doPoly) {
         let minX = Infinity;
@@ -1169,26 +1384,10 @@ export class DelugeEngine {
         let sumX = 0;
         let sumY = 0;
         for (let i = 0; i < p.n; i++) {
-          const px = p.px[i];
-          const py = p.py[i];
-          const rxR = px * sr + py * cr;
-          const ryR = px * cr - py * sr;
-
-          const wx =
-            wO * (oxBase + px * sOEff) +
-            wF * (fcx + px * sF) +
-            wR * (rcx + rxR * sR) +
-            wT * (tcx + px * sT) +
-            wM * (g.cx + p.mx[i] * g.mk);
-          const wy =
-            wO * (oyBase - py * sOEff) +
-            wF * (fcy - py * sF) +
-            wR * (rcy - ryR * sR) +
-            wT * (tcy - py * sT) +
-            wM * (g.cy - p.my[i] * g.mk);
-
-          const sx = wx * z + tx;
-          const sy = wy * z + ty;
+          const lx = p.px[i];
+          const ly = p.py[i];
+          const sx = mapPtX(lx, ly, p.mx[i]);
+          const sy = mapPtY(lx, ly, p.my[i]);
           p.sx[i] = sx;
           p.sy[i] = sy;
           sumX += sx;
@@ -1213,26 +1412,10 @@ export class DelugeEngine {
         let tMinY = Infinity;
         let tMaxY = -Infinity;
         for (let k = 0; k < p.m; k++) {
-          const txLocal = p.ptx[k];
-          const tyLocal = p.pty[k];
-          const rxR = txLocal * sr + tyLocal * cr;
-          const ryR = txLocal * cr - tyLocal * sr;
-
-          const wx =
-            wO * (oxBase + txLocal * sOEff) +
-            wF * (fcx + txLocal * sF) +
-            wR * (rcx + rxR * sR) +
-            wT * (tcx + txLocal * sT) +
-            wM * (g.cx + p.mtx[k] * g.mk);
-          const wy =
-            wO * (oyBase - tyLocal * sOEff) +
-            wF * (fcy - tyLocal * sF) +
-            wR * (rcy - ryR * sR) +
-            wT * (tcy - tyLocal * sT) +
-            wM * (g.cy - p.mty[k] * g.mk);
-
-          const sx = wx * z + tx;
-          const sy = wy * z + ty;
+          const lx = p.ptx[k];
+          const ly = p.pty[k];
+          const sx = mapPtX(lx, ly, p.mtx[k]);
+          const sy = mapPtY(lx, ly, p.mty[k]);
           p.stx[k] = sx;
           p.sty[k] = sy;
           if (sx < tMinX) tMinX = sx;
@@ -1244,10 +1427,20 @@ export class DelugeEngine {
         p.tbMaxX = tMaxX;
         p.tbMinY = tMinY;
         p.tbMaxY = tMaxY;
+        p.ssrcx = p.stx[0];
+        p.ssrcy = p.sty[0];
+        p.sendx = p.stx[p.m - 1];
+        p.sendy = p.sty[p.m - 1];
         if (!doPoly) {
           p.scx = p.stx[Math.floor(p.m / 2)];
           p.scy = p.sty[Math.floor(p.m / 2)];
         }
+      } else {
+        p.ssrcx = mapPtX(p.ptx[0], p.pty[0], p.mtx[0]);
+        p.ssrcy = mapPtY(p.ptx[0], p.pty[0], p.mty[0]);
+        const last = p.m - 1;
+        p.sendx = mapPtX(p.ptx[last], p.pty[last], p.mtx[last]);
+        p.sendy = mapPtY(p.ptx[last], p.pty[last], p.mty[last]);
       }
     };
 
@@ -1269,8 +1462,10 @@ export class DelugeEngine {
     const dimMul = 1 - this.hoverDim * 0.85;
     const density = clamp01(Math.pow(180 / Math.max(this.lastCount, 1), 0.56));
     const lineScale = Math.max(0.18, density) * this.intensity * 1.15;
-    const spreadBoost = 1 + (1 - wO) * 0.55;
-    const fillBase = (0.042 * wO + 0.085 * (1 - wO)) * Math.max(0.18, density) * this.intensity;
+    const spreadBoost = 1 + (1 - wBundle) * 0.55;
+    const fixedFillFade = Math.max(0, 1 - 1.15 * wsFx);
+    const fillBase =
+      (0.042 * wBundle + 0.085 * (1 - wBundle)) * Math.max(0.18, density) * this.intensity * fixedFillFade;
 
     const clipSplit = s > 0.02 && !this.swapActive;
     const clipTo = (h: number): void => {
@@ -1293,22 +1488,21 @@ export class DelugeEngine {
         clipTo(h);
       }
       if (wDepth > 0.01) {
-        this.drawGroupDepth(h, wDepth, dimMul, density, widthScale, wO, wT, z, ty);
+        this.drawGroupDepth(h, wDepth, dimMul, density, widthScale, wBundle, wT, wCtr, z, ty);
       }
       if (wSurf > 0.01) {
-        this.drawGroupSurface(h, wSurf, dimMul, lineScale * spreadBoost, fillBase, widthScale, wT, z, ty);
+        this.drawGroupSurface(h, wSurf, dimMul, lineScale * spreadBoost, fillBase, widthScale, wT, wCtr, z, ty);
       }
       if (wTraj > 0.01) {
-        this.drawGroupTrajectory(h, wTraj, dimMul, lineScale * spreadBoost, widthScale, wO, wM, wT, z, ty);
+        this.drawGroupTrajectory(h, wTraj, dimMul, lineScale * spreadBoost, widthScale, wBundle, wM, wT, wCtr, z, ty);
       }
       if (clipSplit) ctx.restore();
     }
 
-    // Draw Overlay rings & labels on top of opaque Depth fills or glowing Trajectory plumes so they always read crisply
-    if (wO * ax > 0.01 && overlayOnTop) {
-      ctx.globalCompositeOperation = 'source-over';
-      this.drawOverlayGuides(wO * ax, wsR, wsE, wTraj, s);
-    }
+    // Draw Flow/Drop guides cleanly over the flood bundle so axis ticks and SOURCE / END labels always read crisply
+    ctx.globalCompositeOperation = 'source-over';
+    if (wFl * ax > 0.01) this.drawFlowGuides(wFl * ax, aw, wsR, wsE, wsFx, dm, s);
+    if (wDr * ax > 0.01) this.drawDropGuides(wDr * ax, aw, wsR, wsE, wsFx, dm, s);
 
     // Hovered flood: subtle bathymetric depth gradient + refined edge line and gentle glow
     const hp = this.hovered;
@@ -1321,26 +1515,42 @@ export class DelugeEngine {
       ctx.globalAlpha = 1;
 
       const d = hp.f.depth;
+      const prog = this.progress;
       const byType = this.colorBy === 'type';
       const coreCol = byType ? hp.typeDepthCore : hp.depthCore;
       const midCol = byType ? hp.typeDepthMid : hp.depthMid;
       const outerCol = byType ? hp.typeDepthOuter : hp.depthOuter;
-      const gradR = Math.max(10, Math.hypot(hp.bMaxX - hp.bMinX, hp.bMaxY - hp.bMinY) * 0.54);
+      const gradCx = lerp(hp.ssrcx, hp.scx, prog);
+      const gradCy = lerp(hp.ssrcy, hp.scy, prog);
+      const gradR = Math.max(10, Math.hypot(hp.bMaxX - hp.bMinX, hp.bMaxY - hp.bMinY) * 0.54 * Math.max(0.15, prog));
 
       const makeDepthGrad = (scaleAlpha: number): CanvasGradient => {
-        const grad = ctx.createRadialGradient(hp.scx, hp.scy, 0, hp.scx, hp.scy, gradR);
+        const grad = ctx.createRadialGradient(gradCx, gradCy, 0, gradCx, gradCy, gradR);
         grad.addColorStop(0, rgbWithAlpha(coreCol, (0.26 + 0.24 * d) * scaleAlpha));
         grad.addColorStop(0.48, rgbWithAlpha(midCol, (0.16 + 0.14 * d) * scaleAlpha));
         grad.addColorStop(1, rgbWithAlpha(outerCol, (0.11 + 0.08 * d) * scaleAlpha));
         return grad;
       };
 
+      const traceEvolvedPoly = (scale: number): void => {
+        ctx.beginPath();
+        if (scale >= 0.999) {
+          ctx.moveTo(hp.sx[0], hp.sy[0]);
+          for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
+        } else {
+          const ax0 = hp.ssrcx;
+          const ay0 = hp.ssrcy;
+          ctx.moveTo(ax0 + (hp.sx[0] - ax0) * scale, ay0 + (hp.sy[0] - ay0) * scale);
+          for (let i = 1; i < hp.n; i++) {
+            ctx.lineTo(ax0 + (hp.sx[i] - ax0) * scale, ay0 + (hp.sy[i] - ay0) * scale);
+          }
+        }
+        ctx.closePath();
+      };
+
       if (wTraj > 0.5) {
         ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(hp.sx[0], hp.sy[0]);
-        for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
-        ctx.closePath();
+        traceEvolvedPoly(Math.max(0.05, prog));
         ctx.fillStyle = makeDepthGrad(0.72);
         ctx.fill();
         ctx.setLineDash([4, 5]);
@@ -1365,23 +1575,37 @@ export class DelugeEngine {
         ctx.fill();
         drawArrowHead(ctx, hp.stx[hp.m - 2], hp.sty[hp.m - 2], hp.stx[hp.m - 1], hp.sty[hp.m - 1], 6.5);
       } else {
-        // Full flood footprint filled with a subtle radial bathymetric depth gradient
-        ctx.beginPath();
-        ctx.moveTo(hp.sx[0], hp.sy[0]);
-        for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
-        ctx.closePath();
+        // When scrubbing Evolution < 100%, show faint dashed ultimate extent behind the evolved footprint
+        if (prog < 0.99) {
+          ctx.save();
+          traceEvolvedPoly(1);
+          ctx.setLineDash([3, 5]);
+          ctx.strokeStyle = 'rgba(226, 244, 255, 0.22)';
+          ctx.lineWidth = 0.75;
+          ctx.stroke();
+          ctx.restore();
+        }
 
+        // Flood footprint filled with a subtle radial bathymetric depth gradient
+        const drawScale = Math.max(0.04, prog);
+        traceEvolvedPoly(drawScale);
         ctx.fillStyle = makeDepthGrad(1);
         ctx.fill();
 
         // Subtle inner bathymetric depth contour ring for medium/large footprints
-        if (hp.bArea > 450) {
+        if (hp.bArea * drawScale * drawScale > 450) {
           ctx.save();
           ctx.beginPath();
           const sIn = 0.56;
-          ctx.moveTo(hp.scx + (hp.sx[0] - hp.scx) * sIn, hp.scy + (hp.sy[0] - hp.scy) * sIn);
+          const ax0 = hp.ssrcx;
+          const ay0 = hp.ssrcy;
+          const vx0 = ax0 + (hp.sx[0] - ax0) * drawScale;
+          const vy0 = ay0 + (hp.sy[0] - ay0) * drawScale;
+          ctx.moveTo(gradCx + (vx0 - gradCx) * sIn, gradCy + (vy0 - gradCy) * sIn);
           for (let i = 1; i < hp.n; i++) {
-            ctx.lineTo(hp.scx + (hp.sx[i] - hp.scx) * sIn, hp.scy + (hp.sy[i] - hp.scy) * sIn);
+            const vxi = ax0 + (hp.sx[i] - ax0) * drawScale;
+            const vyi = ay0 + (hp.sy[i] - ay0) * drawScale;
+            ctx.lineTo(gradCx + (vxi - gradCx) * sIn, gradCy + (vyi - gradCy) * sIn);
           }
           ctx.closePath();
           ctx.strokeStyle = rgbWithAlpha(coreCol, 0.16 + 0.16 * d);
@@ -1391,10 +1615,7 @@ export class DelugeEngine {
         }
 
         // Refined thin perimeter edge with gentle glow
-        ctx.beginPath();
-        ctx.moveTo(hp.sx[0], hp.sy[0]);
-        for (let i = 1; i < hp.n; i++) ctx.lineTo(hp.sx[i], hp.sy[i]);
-        ctx.closePath();
+        traceEvolvedPoly(drawScale);
         ctx.strokeStyle = 'rgba(226, 244, 255, 0.88)';
         ctx.shadowColor = 'rgba(186, 230, 253, 0.38)';
         ctx.shadowBlur = 4;
@@ -1412,9 +1633,10 @@ export class DelugeEngine {
           drawArrowHead(ctx, hp.stx[hp.m - 2], hp.sty[hp.m - 2], hp.stx[hp.m - 1], hp.sty[hp.m - 1], 4.8);
         }
 
+        // Source origin dot
         ctx.beginPath();
-        ctx.arc(hp.scx, hp.scy, 2.0, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(240, 249, 255, 0.9)';
+        ctx.arc(hp.ssrcx, hp.ssrcy, 2.2, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(240, 249, 255, 0.92)';
         ctx.fill();
       }
       if (clipSplit) ctx.restore();
@@ -1433,6 +1655,7 @@ export class DelugeEngine {
     fillBase: number,
     widthScale: number,
     wT: number,
+    wCtr: number,
     z: number,
     ty: number,
   ): void {
@@ -1441,6 +1664,7 @@ export class DelugeEngine {
     const durY = pl.dur * pl.rate;
     const byType = this.colorBy === 'type';
     const gBaselineY = this.geos[grp]?.ty0 * z + ty;
+    const prog = this.progress;
 
     ctx.globalCompositeOperation = 'screen';
     ctx.lineJoin = 'round';
@@ -1459,13 +1683,23 @@ export class DelugeEngine {
       } else if (this.intro < 1) {
         bloom = easeOutCubic(this.intro);
       }
+      bloom *= prog;
 
       const sevBoost = p.f.sev === 2 ? 1.38 : p.f.sev === 1.5 ? 1.15 : 0.88;
       const color = byType ? p.typeCol : p.magCol;
       const base = p.alpha * dimMul * sevBoost * flash * layerWeight;
 
-      if (wT > 0.25 && p.f.sev >= 1.5) {
-        ctx.globalAlpha = Math.min(0.28, base * lineScale * 0.16 * wT);
+      if (bloom < 0.015) {
+        ctx.globalAlpha = Math.min(0.85, (0.35 + 0.5 * p.magNorm) * base * lineScale);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(p.ssrcx, p.ssrcy, 1.35 * widthScale, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+
+      if (wT * wCtr > 0.15 && p.f.sev >= 1.5) {
+        ctx.globalAlpha = Math.min(0.28, base * lineScale * 0.16 * wT * wCtr);
         ctx.strokeStyle = color;
         ctx.lineWidth = 0.7 * widthScale;
         ctx.beginPath();
@@ -1479,11 +1713,11 @@ export class DelugeEngine {
         ctx.moveTo(p.sx[0], p.sy[0]);
         for (let i = 1; i < p.n; i++) ctx.lineTo(p.sx[i], p.sy[i]);
       } else {
-        const cx = p.scx;
-        const cy = p.scy;
-        ctx.moveTo(cx + (p.sx[0] - cx) * bloom, cy + (p.sy[0] - cy) * bloom);
+        const ax0 = p.ssrcx;
+        const ay0 = p.ssrcy;
+        ctx.moveTo(ax0 + (p.sx[0] - ax0) * bloom, ay0 + (p.sy[0] - ay0) * bloom);
         for (let i = 1; i < p.n; i++) {
-          ctx.lineTo(cx + (p.sx[i] - cx) * bloom, cy + (p.sy[i] - cy) * bloom);
+          ctx.lineTo(ax0 + (p.sx[i] - ax0) * bloom, ay0 + (p.sy[i] - ay0) * bloom);
         }
       }
       ctx.closePath();
@@ -1510,9 +1744,10 @@ export class DelugeEngine {
     dimMul: number,
     lineScale: number,
     widthScale: number,
-    wO: number,
+    wBundle: number,
     wM: number,
     wT: number,
+    wCtr: number,
     z: number,
     ty: number,
   ): void {
@@ -1521,33 +1756,36 @@ export class DelugeEngine {
     const durY = pl.dur * pl.rate;
     const byType = this.colorBy === 'type';
     const gBaselineY = this.geos[grp]?.ty0 * z + ty;
+    const prog = this.progress;
 
     ctx.globalCompositeOperation = 'screen';
     ctx.lineCap = 'butt';
     ctx.lineJoin = 'round';
-    const trajBoost = (1.35 + wO * 0.15) * lineScale;
+    const trajBoost = (1.35 + wBundle * 0.15) * lineScale;
 
     for (const p of this.floods) {
       if (p.grp !== grp || p.alpha < 0.003 || p === this.hovered) continue;
       if (p.tbMaxX < -20 || p.tbMinX > W + 20 || p.tbMaxY < -20 || p.tbMinY > H + 20) continue;
 
-      let lastSeg = p.m - 1;
+      let fracTotal = 1;
       let growing = false;
       if (pl.active) {
         if (pl.clock < p.t) continue;
-        const f = clamp01((pl.clock - p.t) / durY);
-        lastSeg = f * (p.m - 1);
-        growing = f < 1;
+        fracTotal = clamp01((pl.clock - p.t) / durY);
+        growing = fracTotal < 1;
       } else if (this.intro < 1) {
-        lastSeg = easeOutCubic(this.intro) * (p.m - 1);
+        fracTotal = easeOutCubic(this.intro);
       }
+      fracTotal *= prog;
+      const lastSeg = fracTotal * (p.m - 1);
+      const showFront = growing || (prog < 0.995 && prog > 0.005);
 
       const sevBoost = p.f.sev === 2 ? 1.42 : p.f.sev === 1.5 ? 1.18 : 0.9;
       const color = byType ? p.typeCol : p.magCol;
       const base = p.alpha * dimMul * sevBoost * layerWeight;
 
-      if (wT > 0.25 && p.f.sev >= 1.5) {
-        ctx.globalAlpha = Math.min(0.24, base * trajBoost * 0.12 * wT);
+      if (wT * wCtr > 0.15 && p.f.sev >= 1.5) {
+        ctx.globalAlpha = Math.min(0.24, base * trajBoost * 0.12 * wT * wCtr);
         ctx.strokeStyle = color;
         ctx.lineWidth = 0.7 * widthScale;
         ctx.beginPath();
@@ -1556,14 +1794,23 @@ export class DelugeEngine {
         ctx.stroke();
       }
 
+      if (lastSeg < 0.02) {
+        ctx.globalAlpha = Math.min(0.88, base * trajBoost * 0.8);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(p.stx[0], p.sty[0], 1.4 * widthScale, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+
       ctx.strokeStyle = color;
       // Draw smooth midpoint quadratic segments so curved outer trajectories have zero polygonal kinks
       const m = p.m;
       for (let k = 1; k < m; k++) {
         if (k - 1 >= lastSeg) break;
         const frac = Math.min(1, lastSeg - (k - 1));
-        const prog = k / (m - 1);
-        const dirFade = 0.34 + 0.66 * prog;
+        const segProg = k / (m - 1);
+        const dirFade = 0.34 + 0.66 * segProg;
         const wLocal = (p.twNorm[k - 1] + p.twNorm[k]) * 0.5;
         ctx.globalAlpha = Math.min(0.95, (0.28 + 0.54 * p.magNorm) * dirFade * base * trajBoost);
         ctx.lineWidth = (0.7 + 1.5 * wLocal * (0.6 + 0.4 * p.magNorm)) * widthScale;
@@ -1590,17 +1837,17 @@ export class DelugeEngine {
         ctx.stroke();
       }
 
-      if (growing) {
+      if (showFront) {
         const k = Math.min(m - 2, Math.floor(lastSeg));
         const fr = lastSeg - k;
         const hx = p.stx[k] + (p.stx[k + 1] - p.stx[k]) * fr;
         const hy = p.sty[k] + (p.sty[k + 1] - p.sty[k]) * fr;
-        ctx.globalAlpha = Math.min(1, 0.95 * p.alpha * layerWeight);
+        ctx.globalAlpha = Math.min(1, (growing ? 0.95 : 0.72) * p.alpha * layerWeight);
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(hx, hy, 1.8 * widthScale, 0, Math.PI * 2);
+        ctx.arc(hx, hy, (growing ? 1.8 : 1.4) * widthScale, 0, Math.PI * 2);
         ctx.fill();
-      } else if (wM + wO > 0.3 && p.f.sev >= 1.5) {
+      } else if (wM + wBundle > 0.3 && p.f.sev >= 1.5) {
         const ex = p.stx[m - 1];
         const ey = p.sty[m - 1];
         ctx.globalAlpha = Math.min(0.85, base * trajBoost * 0.72);
@@ -1622,8 +1869,9 @@ export class DelugeEngine {
     dimMul: number,
     density: number,
     widthScale: number,
-    wO: number,
+    wBundle: number,
     wT: number,
+    wCtr: number,
     z: number,
     ty: number,
   ): void {
@@ -1632,10 +1880,14 @@ export class DelugeEngine {
     const durY = pl.dur * pl.rate;
     const byType = this.colorBy === 'type';
     const gBaselineY = this.geos[grp]?.ty0 * z + ty;
+    const prog = this.progress;
 
     ctx.globalCompositeOperation = 'source-over';
     ctx.lineJoin = 'round';
-    const depthAlphaBase = Math.min(0.82, Math.max(0.14, density * 0.55) * this.intensity * (wO > 0.5 ? 0.62 : 1.05));
+    const depthAlphaBase = Math.min(
+      0.82,
+      Math.max(0.14, density * 0.55) * this.intensity * (wBundle > 0.5 ? 0.62 : 1.05),
+    );
 
     for (const p of this.floodsByDepth) {
       if (p.grp !== grp || p.alpha < 0.003 || p === this.hovered) continue;
@@ -1648,22 +1900,35 @@ export class DelugeEngine {
       } else if (this.intro < 1) {
         bloom = easeOutCubic(this.intro);
       }
+      bloom *= prog;
 
       const d = p.f.depth;
       const base = p.alpha * dimMul * layerWeight;
       const outerCol = byType ? p.typeDepthOuter : p.depthOuter;
       const midCol = byType ? p.typeDepthMid : p.depthMid;
       const coreCol = byType ? p.typeDepthCore : p.depthCore;
-      const cx = p.scx;
-      const cy = p.scy;
+      const ax0 = p.ssrcx;
+      const ay0 = p.ssrcy;
 
-      if (wT > 0.25 && d >= 0.55) {
-        ctx.globalAlpha = Math.min(0.28, base * depthAlphaBase * 0.35 * wT);
+      if (bloom < 0.015) {
+        ctx.fillStyle = coreCol;
+        ctx.globalAlpha = Math.min(0.85, depthAlphaBase * (0.5 + 0.5 * d) * base);
+        ctx.beginPath();
+        ctx.arc(ax0, ay0, 1.4 * widthScale, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+
+      const cxB = lerp(ax0, p.scx, bloom);
+      const cyB = lerp(ay0, p.scy, bloom);
+
+      if (wT * wCtr > 0.15 && d >= 0.55) {
+        ctx.globalAlpha = Math.min(0.28, base * depthAlphaBase * 0.35 * wT * wCtr);
         ctx.strokeStyle = coreCol;
         ctx.lineWidth = 0.7 * widthScale;
         ctx.beginPath();
-        ctx.moveTo(cx, gBaselineY);
-        ctx.lineTo(cx, lerp(gBaselineY, cy, bloom));
+        ctx.moveTo(p.scx, gBaselineY);
+        ctx.lineTo(p.scx, lerp(gBaselineY, p.scy, bloom));
         ctx.stroke();
       }
 
@@ -1672,9 +1937,9 @@ export class DelugeEngine {
         ctx.moveTo(p.sx[0], p.sy[0]);
         for (let i = 1; i < p.n; i++) ctx.lineTo(p.sx[i], p.sy[i]);
       } else {
-        ctx.moveTo(cx + (p.sx[0] - cx) * bloom, cy + (p.sy[0] - cy) * bloom);
+        ctx.moveTo(ax0 + (p.sx[0] - ax0) * bloom, ay0 + (p.sy[0] - ay0) * bloom);
         for (let i = 1; i < p.n; i++) {
-          ctx.lineTo(cx + (p.sx[i] - cx) * bloom, cy + (p.sy[i] - cy) * bloom);
+          ctx.lineTo(ax0 + (p.sx[i] - ax0) * bloom, ay0 + (p.sy[i] - ay0) * bloom);
         }
       }
       ctx.closePath();
@@ -1687,12 +1952,16 @@ export class DelugeEngine {
       ctx.lineWidth = 0.75 * widthScale;
       ctx.stroke();
 
-      if (p.bArea > 110) {
-        const s2 = 0.68 * bloom;
+      if (p.bArea * bloom * bloom > 110) {
+        const s2 = 0.68;
         ctx.beginPath();
-        ctx.moveTo(cx + (p.sx[0] - cx) * s2, cy + (p.sy[0] - cy) * s2);
+        const vx0 = ax0 + (p.sx[0] - ax0) * bloom;
+        const vy0 = ay0 + (p.sy[0] - ay0) * bloom;
+        ctx.moveTo(cxB + (vx0 - cxB) * s2, cyB + (vy0 - cyB) * s2);
         for (let i = 1; i < p.n; i++) {
-          ctx.lineTo(cx + (p.sx[i] - cx) * s2, cy + (p.sy[i] - cy) * s2);
+          const vxi = ax0 + (p.sx[i] - ax0) * bloom;
+          const vyi = ay0 + (p.sy[i] - ay0) * bloom;
+          ctx.lineTo(cxB + (vxi - cxB) * s2, cyB + (vyi - cyB) * s2);
         }
         ctx.closePath();
         ctx.fillStyle = midCol;
@@ -1700,11 +1969,15 @@ export class DelugeEngine {
         ctx.fill();
       }
 
-      const s3 = 0.36 * bloom;
+      const s3 = 0.36;
       ctx.beginPath();
-      ctx.moveTo(cx + (p.sx[0] - cx) * s3, cy + (p.sy[0] - cy) * s3);
+      const vx0 = ax0 + (p.sx[0] - ax0) * bloom;
+      const vy0 = ay0 + (p.sy[0] - ay0) * bloom;
+      ctx.moveTo(cxB + (vx0 - cxB) * s3, cyB + (vy0 - cyB) * s3);
       for (let i = 1; i < p.n; i++) {
-        ctx.lineTo(cx + (p.sx[i] - cx) * s3, cy + (p.sy[i] - cy) * s3);
+        const vxi = ax0 + (p.sx[i] - ax0) * bloom;
+        const vyi = ay0 + (p.sy[i] - ay0) * bloom;
+        ctx.lineTo(cxB + (vxi - cxB) * s3, cyB + (vyi - cyB) * s3);
       }
       ctx.closePath();
       ctx.fillStyle = coreCol;
@@ -1715,11 +1988,109 @@ export class DelugeEngine {
 
   // ---------- view guides & axes ----------
 
-  /** Overlay mode: concentric area rings (Surface/Depth) smoothly morphing to Headwater -> Downstream flow axis (Trajectory). */
-  private drawOverlayGuides(alpha: number, wsR: number, wsE: number, wTraj: number, s: number): void {
+  /** Concentric area rings drawn when Anchor = Centre in Flow or Drop. */
+  private drawCenteredAreaRings(
+    ox: number,
+    oy: number,
+    g: Geo,
+    ar: number,
+    wsR: number,
+    wsE: number,
+    kCtr: number,
+    peqCtr: number,
+    vertical: boolean,
+  ): void {
+    const { ctx } = this;
+    const { z } = this.cam;
+    const span = Math.min(g.vw, g.vh) * 0.42 * z;
+
+    ctx.setLineDash([2, 8]);
+    ctx.strokeStyle = '#94A3B8';
+    ctx.globalAlpha = ar * 0.22;
+    ctx.beginPath();
+    ctx.moveTo(ox - span * (vertical ? 0.72 : 1), oy);
+    ctx.lineTo(ox + span * (vertical ? 0.72 : 1), oy);
+    ctx.moveTo(ox, oy - span * (vertical ? 1 : 0.72));
+    ctx.lineTo(ox, oy + span * (vertical ? 1 : 0.72));
+    ctx.stroke();
+
+    if (wsR > 0.02) {
+      ctx.setLineDash([3, 7]);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      for (const areaKm2 of OVERLAY_AREA_RINGS_KM2) {
+        const rKm = Math.sqrt(areaKm2 / Math.PI);
+        const r = rKm * kCtr * z;
+        if (r < 14 || r > Math.max(g.vw, g.vh) * 0.72 * z) continue;
+        ctx.globalAlpha = ar * wsR * 0.34;
+        ctx.strokeStyle = '#CBD5E1';
+        ctx.beginPath();
+        ctx.arc(ox, oy, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = ar * wsR * 0.92;
+        ctx.fillStyle = '#E2E8F0';
+        const lbl = areaKm2 >= 1_000_000 ? `${areaKm2 / 1_000_000}M KM²` : `${areaKm2 / 1_000}K KM²`;
+        ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
+        ctx.shadowBlur = 4;
+        ctx.fillText(lbl, ox + 6, oy - r - 3);
+        ctx.shadowBlur = 0;
+      }
+    }
+
+    if (wsE > 0.02) {
+      const r = peqCtr * z;
+      ctx.setLineDash([3, 7]);
+      ctx.globalAlpha = ar * wsE * 0.34;
+      ctx.strokeStyle = '#CBD5E1';
+      ctx.beginPath();
+      ctx.arc(ox, oy, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = ar * wsE * 0.85;
+      ctx.fillStyle = '#E2E8F0';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
+      ctx.shadowBlur = 4;
+      ctx.fillText('EQUAL AREA CIRCLE', ox + 6, oy - r - 4);
+      ctx.shadowBlur = 0;
+    }
+
+    ctx.setLineDash([]);
+    ctx.globalAlpha = ar * 0.75;
+    ctx.fillStyle = '#E2E8F0';
+    ctx.beginPath();
+    ctx.arc(ox, oy, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = ar * 0.62;
+    ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
+    ctx.shadowBlur = 4;
+    if (vertical) {
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('↑  DOWNSTREAM AXIS', ox, oy - span - 6);
+    } else {
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('DOWNSTREAM AXIS  →', ox + span, oy - 5);
+    }
+    ctx.shadowBlur = 0;
+  }
+
+  /** Flow mode: horizontal Source -> Downstream/End Point evolution guides (or concentric rings when Centre). */
+  private drawFlowGuides(
+    alpha: number,
+    aw: number[],
+    wsR: number,
+    wsE: number,
+    wsFx: number,
+    dm: Dim,
+    s: number,
+  ): void {
     const { ctx } = this;
     const { z, tx, ty } = this.cam;
-    const wRing = 1 - wTraj;
+    const [wSrc, wCtr, wEnd] = aw;
+    const wEdge = wSrc + wEnd;
     ctx.save();
     ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
     ctx.lineWidth = 1;
@@ -1730,112 +2101,192 @@ export class DelugeEngine {
       const g = this.geos[h];
       const ox = g.cx * z + tx;
       const oy = g.cy * z + ty;
-      const span = Math.min(g.vw, g.vh) * 0.42 * z;
 
-      // Surface / Depth guides: concentric area rings & centered crosshairs
-      if (wRing > 0.02) {
-        const ar = a * wRing;
+      if (wCtr > 0.02) {
+        this.drawCenteredAreaRings(ox, oy, g, a * wCtr, wsR, wsE, dm.kFlCtr, dm.peqFlCtr, false);
+      }
+
+      if (wEdge > 0.02) {
+        const ae = a * wEdge;
+        const x0 = g.flowX0 * z + tx;
+        const x1 = g.flowX1 * z + tx;
+        const narrow = g.vw < 360;
+
+        // Horizontal evolution axis
         ctx.setLineDash([2, 8]);
         ctx.strokeStyle = '#94A3B8';
-        ctx.globalAlpha = ar * 0.22;
+        ctx.globalAlpha = ae * 0.28;
         ctx.beginPath();
-        ctx.moveTo(ox - span, oy);
-        ctx.lineTo(ox + span, oy);
-        ctx.moveTo(ox, oy - span * 0.72);
-        ctx.lineTo(ox, oy + span * 0.72);
+        ctx.moveTo(x0, oy);
+        ctx.lineTo(x1, oy);
         ctx.stroke();
 
-        if (wsR > 0.02) {
-          ctx.setLineDash([3, 7]);
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'bottom';
-          for (const areaKm2 of OVERLAY_AREA_RINGS_KM2) {
-            const rKm = Math.sqrt(areaKm2 / Math.PI);
-            const r = rKm * this.dim.kO * z;
-            if (r < 14 || r > Math.max(g.vw, g.vh) * 0.72 * z) continue;
-            ctx.globalAlpha = ar * wsR * 0.34;
+        const drawHaloText = (text: string, lx: number, ly: number, textAlpha: number): void => {
+          ctx.lineJoin = 'round';
+          ctx.lineWidth = 3.8;
+          ctx.strokeStyle = 'rgba(8, 9, 12, 0.92)';
+          ctx.globalAlpha = textAlpha;
+          ctx.strokeText(text, lx, ly);
+          ctx.fillStyle = '#E2E8F0';
+          ctx.fillText(text, lx, ly);
+          ctx.lineWidth = 1;
+        };
+
+        // Distance ticks along the axis in Real scale
+        if (wsR > 0.02 && !narrow) {
+          ctx.setLineDash([]);
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          const fromEnd = wEnd > wSrc;
+          for (const distKm of FLOW_DIST_TICKS_KM) {
+            const dxPx = distKm * dm.kFlEdge * z;
+            if (dxPx < 36 || dxPx > x1 - x0 - 20) continue;
+            const txp = fromEnd ? x1 - dxPx : x0 + dxPx;
+            ctx.globalAlpha = ae * wsR * 0.48;
             ctx.strokeStyle = '#CBD5E1';
             ctx.beginPath();
-            ctx.arc(ox, oy, r, 0, Math.PI * 2);
+            ctx.moveTo(txp, oy - 4);
+            ctx.lineTo(txp, oy + 4);
             ctx.stroke();
-            ctx.globalAlpha = ar * wsR * 0.92;
-            ctx.fillStyle = '#E2E8F0';
-            const lbl = areaKm2 >= 1_000_000 ? `${areaKm2 / 1_000_000}M KM²` : `${areaKm2 / 1_000}K KM²`;
-            ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
-            ctx.shadowBlur = 4;
-            ctx.fillText(lbl, ox + 6, oy - r - 3);
-            ctx.shadowBlur = 0;
+            drawHaloText(`${distKm} KM`, txp, oy + 8, ae * wsR * 0.85);
           }
         }
 
-        if (wsE > 0.02) {
-          const r = this.dim.peqO * z;
-          ctx.setLineDash([3, 7]);
-          ctx.globalAlpha = ar * wsE * 0.34;
-          ctx.strokeStyle = '#CBD5E1';
+        // Pinned Source and/or End Point dots
+        const dotStart = Math.max(wSrc, wEnd * wsFx);
+        const dotEnd = Math.max(wEnd, wSrc * wsFx);
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#FFFFFF';
+        if (dotStart > 0.02) {
+          ctx.globalAlpha = a * dotStart * 0.92;
           ctx.beginPath();
-          ctx.arc(ox, oy, r, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.globalAlpha = ar * wsE * 0.85;
-          ctx.fillStyle = '#E2E8F0';
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'bottom';
-          ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
-          ctx.shadowBlur = 4;
-          ctx.fillText('EQUAL AREA CIRCLE', ox + 6, oy - r - 4);
-          ctx.shadowBlur = 0;
+          ctx.arc(x0, oy, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        if (dotEnd > 0.02) {
+          ctx.globalAlpha = a * dotEnd * 0.92;
+          ctx.beginPath();
+          ctx.arc(x1, oy, 3, 0, Math.PI * 2);
+          ctx.fill();
         }
 
-        ctx.setLineDash([]);
-        ctx.globalAlpha = ar * 0.75;
-        ctx.fillStyle = '#E2E8F0';
-        ctx.beginPath();
-        ctx.arc(ox, oy, 2.2, 0, Math.PI * 2);
-        ctx.fill();
+        // Labels positioned cleanly clear of the bright endpoint glow
+        if (narrow) {
+          ctx.textBaseline = 'top';
+          ctx.textAlign = 'left';
+          drawHaloText('SOURCE', x0, oy + 12, ae * 0.88);
+          ctx.textAlign = 'right';
+          drawHaloText(wsFx > 0.5 || wEnd > 0.5 ? 'END' : 'FLOW →', x1, oy + 12, ae * 0.88);
+        } else {
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'right';
+          drawHaloText('SOURCE', x0 - 18, oy, ae * 0.88);
+          ctx.textAlign = 'left';
+          drawHaloText(wsFx > 0.5 || wEnd > 0.5 ? 'END POINT' : 'DOWNSTREAM  →', x1 + 18, oy, ae * 0.88);
+        }
+      }
+    }
+    ctx.restore();
+  }
 
-        ctx.globalAlpha = ar * 0.62;
-        ctx.textAlign = 'right';
-        ctx.textBaseline = 'bottom';
-        ctx.shadowColor = 'rgba(8, 9, 12, 0.9)';
-        ctx.shadowBlur = 4;
-        ctx.fillText('PRINCIPAL AXIS  →', ox + span, oy - 5);
-        ctx.shadowBlur = 0;
+  /** Drop mode: vertical Source (bottom) -> End Point (top) evolution guides (matching Vortex Drop). */
+  private drawDropGuides(
+    alpha: number,
+    aw: number[],
+    wsR: number,
+    wsE: number,
+    wsFx: number,
+    dm: Dim,
+    s: number,
+  ): void {
+    const { ctx } = this;
+    const { z, tx, ty } = this.cam;
+    const [wSrc, wCtr, wEnd] = aw;
+    const wEdge = wSrc + wEnd;
+    ctx.save();
+    ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
+    ctx.lineWidth = 1;
+
+    for (let h = 0; h < this.nGroups; h++) {
+      const a = h === 0 ? alpha : alpha * s;
+      if (a < 0.005) continue;
+      const g = this.geos[h];
+      const ox = g.cx * z + tx;
+      const oy = g.cy * z + ty;
+
+      if (wCtr > 0.02) {
+        this.drawCenteredAreaRings(ox, oy, g, a * wCtr, wsR, wsE, dm.kDrCtr, dm.peqDrCtr, true);
       }
 
-      // Trajectory flow guide: place labels cleanly at left/right panel edges outside the luminous core (matching Vortex Flow)
-      if (wTraj > 0.02) {
-        const at = a * wTraj;
-        const startX = (g.cx - g.vw * 0.34) * z + tx;
-        const endX = (g.cx + g.vw * 0.38) * z + tx;
+      if (wEdge > 0.02) {
+        const ae = a * wEdge;
+        const y0 = g.dropY0 * z + ty; // bottom (Source)
+        const y1 = g.dropY1 * z + ty; // top (End Point)
+        const compact = g.vh < 320;
+
+        // Vertical evolution spine
         ctx.setLineDash([2, 8]);
         ctx.strokeStyle = '#94A3B8';
-        ctx.globalAlpha = at * 0.25;
+        ctx.globalAlpha = ae * 0.28;
         ctx.beginPath();
-        ctx.moveTo(startX, oy);
-        ctx.lineTo(endX, oy);
+        ctx.moveTo(ox, y0);
+        ctx.lineTo(ox, y1);
         ctx.stroke();
 
-        ctx.setLineDash([]);
-        ctx.globalAlpha = at * 0.9;
-        ctx.fillStyle = '#FFFFFF';
-        ctx.beginPath();
-        ctx.arc(startX, oy, 3, 0, Math.PI * 2);
-        ctx.fill();
+        const drawHaloText = (text: string, lx: number, ly: number, textAlpha: number): void => {
+          ctx.lineJoin = 'round';
+          ctx.lineWidth = 3.8;
+          ctx.strokeStyle = 'rgba(8, 9, 12, 0.92)';
+          ctx.globalAlpha = textAlpha;
+          ctx.strokeText(text, lx, ly);
+          ctx.fillStyle = '#E2E8F0';
+          ctx.fillText(text, lx, ly);
+          ctx.lineWidth = 1;
+        };
 
-        // Edge-aligned labels clear of the central glowing trajectory bundle
-        const edgeL = g.cx - g.vw / 2 + 16;
-        const edgeR = g.cx + g.vw / 2 - 16;
-        const narrow = g.vw < 250;
-        ctx.globalAlpha = at * 0.78;
-        ctx.fillStyle = '#CBD5E1';
-        ctx.shadowColor = 'rgba(8, 9, 12, 0.95)';
-        ctx.shadowBlur = 5;
-        ctx.textBaseline = 'middle';
-        ctx.textAlign = 'left';
-        ctx.fillText('HEADWATER', edgeL, oy);
-        ctx.textAlign = 'right';
-        ctx.fillText('DOWNSTREAM FLOW  →', edgeR, oy + (narrow ? 14 : 0));
-        ctx.shadowBlur = 0;
+        // Distance ticks along vertical spine in Real scale
+        if (wsR > 0.02 && !compact) {
+          ctx.setLineDash([]);
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          const fromEnd = wEnd > wSrc;
+          for (const distKm of FLOW_DIST_TICKS_KM) {
+            const dyPx = distKm * dm.kDrEdge * z;
+            if (dyPx < 30 || dyPx > y0 - y1 - 20) continue;
+            const typ = fromEnd ? y1 + dyPx : y0 - dyPx;
+            ctx.globalAlpha = ae * wsR * 0.48;
+            ctx.strokeStyle = '#CBD5E1';
+            ctx.beginPath();
+            ctx.moveTo(ox - 4, typ);
+            ctx.lineTo(ox + 4, typ);
+            ctx.stroke();
+            drawHaloText(`${distKm} KM`, ox + 9, typ, ae * wsR * 0.85);
+          }
+        }
+
+        // Pinned Source (bottom) and/or End Point (top) dots
+        const dotStart = Math.max(wSrc, wEnd * wsFx);
+        const dotEnd = Math.max(wEnd, wSrc * wsFx);
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#FFFFFF';
+        if (dotStart > 0.02) {
+          ctx.globalAlpha = a * dotStart * 0.92;
+          ctx.beginPath();
+          ctx.arc(ox, y0, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        if (dotEnd > 0.02) {
+          ctx.globalAlpha = a * dotEnd * 0.92;
+          ctx.beginPath();
+          ctx.arc(ox, y1, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        drawHaloText('SOURCE', ox, y0 + 18, ae * 0.88);
+        ctx.textBaseline = 'bottom';
+        drawHaloText(wsFx > 0.5 || wEnd > 0.5 ? '↑  END POINT' : '↑  DOWNSTREAM', ox, y1 - 18, ae * 0.88);
       }
     }
     ctx.restore();
@@ -1924,10 +2375,12 @@ export class DelugeEngine {
     ctx.restore();
   }
 
-  /** Radial mode: chronological compass ring (1985 at top, sweeping clockwise) + magnitude rings. */
-  private drawRadialGuides(alpha: number, s: number): void {
+  /** Radial mode: chronological compass ring (1985 at top, sweeping clockwise) + Source hub or Magnitude rings. */
+  private drawRadialGuides(alpha: number, aw: number[], wsFx: number, dm: Dim, s: number): void {
     const { ctx } = this;
     const { z, tx, ty } = this.cam;
+    const [wSrc, wCtr, wEnd] = aw;
+    const wEdge = wSrc + wEnd;
     const span = this.tMax - this.tMin;
     ctx.save();
     const compactSplit = s > 0.4 && this.nGroups > 3;
@@ -1947,7 +2400,7 @@ export class DelugeEngine {
       const g = this.geos[h];
       const cx = g.cx * z + tx;
       const cy = g.cy * z + ty;
-      const R = this.dim.radOuter * lerp(1.07, 1.05, s) * z;
+      const R = dm.radOuter * lerp(1.07, 1.05, s) * z;
 
       // Outer chronological ring
       ctx.globalAlpha = a * 0.16;
@@ -1955,22 +2408,52 @@ export class DelugeEngine {
       ctx.arc(cx, cy, R, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Inner magnitude reference rings (M4, M6, M8)
-      ctx.setLineDash([2, 7]);
-      for (const mVal of [4, 6, 8]) {
-        const mn = clamp01((mVal - MAG_MIN) / (MAG_MAX - MAG_MIN));
-        const r = (this.dim.radInner + mn * (this.dim.radOuter - this.dim.radInner)) * z;
-        ctx.globalAlpha = a * 0.14;
+      // Source/End anchor: central source hub ring + outer end-point ring when End or Fixed ends is active
+      if (wEdge > 0.02) {
+        const ae = a * wEdge;
+        ctx.globalAlpha = ae * 0.3;
         ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.arc(cx, cy, dm.radCore * z, 0, Math.PI * 2);
         ctx.stroke();
-        if (this.nGroups <= 2 || s < 0.5) {
-          ctx.globalAlpha = a * 0.5;
-          ctx.fillText(`M${mVal}`, cx, cy - r - 7);
+
+        ctx.globalAlpha = ae * 0.72;
+        ctx.fillStyle = '#E2E8F0';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        const rimWeight = Math.max(wEnd, wSrc * wsFx);
+        if (rimWeight > 0.02) {
+          ctx.setLineDash([2, 6]);
+          ctx.globalAlpha = a * rimWeight * 0.25;
+          ctx.beginPath();
+          ctx.arc(cx, cy, (dm.radCore + dm.pfxRadEdge) * z, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
         }
       }
-      ctx.setLineDash([]);
 
+      // Centre anchor: inner magnitude reference rings (M4, M6, M8)
+      if (wCtr > 0.02) {
+        const ac = a * wCtr;
+        ctx.setLineDash([2, 7]);
+        ctx.fillStyle = '#CBD5E1';
+        for (const mVal of [4, 6, 8]) {
+          const mn = clamp01((mVal - MAG_MIN) / (MAG_MAX - MAG_MIN));
+          const r = (dm.radInner + mn * (dm.radOuter - dm.radInner)) * z;
+          ctx.globalAlpha = ac * 0.14;
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.stroke();
+          if (this.nGroups <= 2 || s < 0.5) {
+            ctx.globalAlpha = ac * 0.5;
+            ctx.fillText(`M${mVal}`, cx, cy - r - 7);
+          }
+        }
+        ctx.setLineDash([]);
+      }
+
+      ctx.fillStyle = '#CBD5E1';
       for (let j = 0; j < marks; j++) {
         const phi = (j / marks) * Math.PI * 2;
         const sx = Math.sin(phi);
@@ -2006,10 +2489,11 @@ export class DelugeEngine {
     ctx.restore();
   }
 
-  /** Timeline mode: baseline with 5-year ticks, magnitude guide lines, and playback cursor. */
-  private drawTimeAxis(alpha: number, s: number): void {
+  /** Timeline mode: baseline with 5-year ticks, rising Source->End guides (or Magnitude guides when Centre). */
+  private drawTimeAxis(alpha: number, aw: number[], wsFx: number, dm: Dim, s: number): void {
     const { ctx } = this;
     const { z, tx, ty } = this.cam;
+    const [wSrc, wCtr, wEnd] = aw;
     const span = this.tMax - this.tMin;
     ctx.save();
     ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
@@ -2027,28 +2511,44 @@ export class DelugeEngine {
       const x1 = g.t1x * z + tx;
 
       // Baseline
-      ctx.globalAlpha = a * 0.4;
+      ctx.globalAlpha = a * 0.42;
       ctx.beginPath();
       ctx.moveTo(x0, y0);
       ctx.lineTo(x1, y0);
       ctx.stroke();
 
-      // Horizontal magnitude guides (M4, M6, M8)
-      ctx.setLineDash([2, 8]);
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      for (const mVal of [4, 6, 8]) {
-        const mn = clamp01((mVal - MAG_MIN) / (MAG_MAX - MAG_MIN));
-        const ym = (g.ty0 - mn * g.tH) * z + ty;
-        ctx.globalAlpha = a * 0.1;
+      // Top endpoint guide line when End anchor or Fixed ends is active
+      const topGuide = Math.max(wEnd, wSrc * wsFx);
+      if (topGuide > 0.02) {
+        const yEnd = (g.ty0 - dm.pfxTimeEdge) * z + ty;
+        ctx.setLineDash([2, 8]);
+        ctx.globalAlpha = a * topGuide * 0.24;
         ctx.beginPath();
-        ctx.moveTo(x0, ym);
-        ctx.lineTo(x1, ym);
+        ctx.moveTo(x0, yEnd);
+        ctx.lineTo(x1, yEnd);
         ctx.stroke();
-        ctx.globalAlpha = a * 0.6;
-        ctx.fillText(`M${mVal}`, x0 - 7, ym);
+        ctx.setLineDash([]);
       }
-      ctx.setLineDash([]);
+
+      // Centre anchor: horizontal magnitude guides (M4, M6, M8)
+      if (wCtr > 0.02) {
+        const ac = a * wCtr;
+        ctx.setLineDash([2, 8]);
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        for (const mVal of [4, 6, 8]) {
+          const mn = clamp01((mVal - MAG_MIN) / (MAG_MAX - MAG_MIN));
+          const ym = (g.ty0 - mn * g.tH) * z + ty;
+          ctx.globalAlpha = ac * 0.1;
+          ctx.beginPath();
+          ctx.moveTo(x0, ym);
+          ctx.lineTo(x1, ym);
+          ctx.stroke();
+          ctx.globalAlpha = ac * 0.6;
+          ctx.fillText(`M${mVal}`, x0 - 7, ym);
+        }
+        ctx.setLineDash([]);
+      }
 
       // Year ticks
       ctx.textAlign = 'center';
@@ -2177,6 +2677,7 @@ export class DelugeEngine {
     const px = ptr.x;
     const py = ptr.y;
     const trajMode = this.curRenderWeight[1] > 0.5;
+    const prog = this.progress;
 
     if (trajMode) {
       const pad = 12;
@@ -2185,8 +2686,13 @@ export class DelugeEngine {
       for (const p of this.floods) {
         if (!p.target || p.alpha < 0.5) continue;
         if (px < p.tbMinX - pad || px > p.tbMaxX + pad || py < p.tbMinY - pad || py > p.tbMaxY + pad) continue;
+        const lastSeg = Math.max(0.05, prog) * (p.m - 1);
         for (let k = 1; k < p.m; k++) {
-          const d2 = segDist2(px, py, p.stx[k - 1], p.sty[k - 1], p.stx[k], p.sty[k]);
+          if (k - 1 >= lastSeg) break;
+          const frac = Math.min(1, lastSeg - (k - 1));
+          const x1 = frac >= 0.999 ? p.stx[k] : lerp(p.stx[k - 1], p.stx[k], frac);
+          const y1 = frac >= 0.999 ? p.sty[k] : lerp(p.sty[k - 1], p.sty[k], frac);
+          const d2 = segDist2(px, py, p.stx[k - 1], p.sty[k - 1], x1, y1);
           if (d2 < bestD2) {
             bestD2 = d2;
             best = p;
@@ -2199,6 +2705,10 @@ export class DelugeEngine {
 
     const pad = 10;
     const maxEdgeD2 = 11 * 11;
+    const partial = prog < 0.99;
+    const effProg = Math.max(0.04, prog);
+    const invProg = 1 / effProg;
+    const progSq = effProg * effProg;
 
     let bestEdge: Prepared | null = null;
     let bestEdgeD2 = maxEdgeD2;
@@ -2209,16 +2719,19 @@ export class DelugeEngine {
       if (!p.target || p.alpha < 0.5) continue;
       if (px < p.bMinX - pad || px > p.bMaxX + pad || py < p.bMinY - pad || py > p.bMaxY + pad) continue;
 
+      const qx = partial ? p.ssrcx + (px - p.ssrcx) * invProg : px;
+      const qy = partial ? p.ssrcy + (py - p.ssrcy) * invProg : py;
+
       for (let i = 0; i < p.n; i++) {
         const j = (i + 1) % p.n;
-        const d2 = segDist2(px, py, p.sx[i], p.sy[i], p.sx[j], p.sy[j]);
+        const d2 = segDist2(qx, qy, p.sx[i], p.sy[i], p.sx[j], p.sy[j]) * (partial ? progSq : 1);
         if (d2 < bestEdgeD2) {
           bestEdgeD2 = d2;
           bestEdge = p;
         }
       }
 
-      if (p.bArea < bestInsideArea && pointInPoly(px, py, p.sx, p.sy, p.n)) {
+      if (p.bArea < bestInsideArea && pointInPoly(qx, qy, p.sx, p.sy, p.n)) {
         bestInsideArea = p.bArea;
         bestInside = p;
       }
